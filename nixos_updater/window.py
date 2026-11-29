@@ -541,6 +541,14 @@ class Window(Adw.ApplicationWindow):
         self._pulse_id = 0
         return GLib.SOURCE_REMOVE
 
+    def _updated_at(self):
+        """When flake.lock was last written (by this app or by hand): ' · Updated Nov 28, 14:05'."""
+        try:
+            ts = (Path(self.cfg.directory) / "flake.lock").stat().st_mtime
+        except OSError:
+            return ""
+        return " · Updated " + time.strftime("%b %d, %H:%M", time.localtime(ts)).replace(" 0", " ", 1)
+
     def _subtitle(self, s, phase):
         gen = f"Generation {s.generation or '?'}"
         if phase == "running":
@@ -552,14 +560,14 @@ class Window(Adw.ApplicationWindow):
             return s.error
         if phase == "updates":
             n = sum(i.changed for i in s.inputs)
-            return f"{n} input{'' if n == 1 else 's'} updated · {gen} · Linux {s.kernel}"
+            return f"{n} input{'' if n == 1 else 's'} updated · {gen} · Linux {s.kernel}{self._updated_at()}"
         if phase == "ready":
             kernel = f" · Linux {s.new_kernel}" if s.new_kernel not in ("?", s.kernel) else ""
             return f"Generation {s.new_generation} is built and waiting{kernel}"
         if phase == "restart":
-            return f"{gen} · Restart to run Linux {s.kernel}"
+            return f"{gen} · Restart to run Linux {s.kernel}{self._updated_at()}"
         checked = f" · Checked {clock(self.cfg.last_check)}" if self.cfg.last_check else ""
-        return f"{gen} · Linux {s.kernel}{checked}"
+        return f"{gen} · Linux {s.kernel}{self._updated_at()}{checked}"
 
     def _render_log(self, s):
         if len(s.log) < self._log_shown:        # a new job started: start the buffer over
