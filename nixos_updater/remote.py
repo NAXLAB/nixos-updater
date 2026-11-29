@@ -9,7 +9,7 @@ import time
 
 from . import runstate
 from .config import STATE_DIR
-from .engine import Engine
+from .engine import Engine, needs_sudo
 
 STALE_AFTER = 30   # seconds without a heartbeat from a runner that claims to be running
 
@@ -44,7 +44,7 @@ class Remote(Engine):
         if job.startswith("switch") and self.cfg.gc_due():
             steps.append("gc")
         cmds = [self.cfg.gc_command() if k == "gc" else self.cfg.command(k) for k in steps]
-        return any("sudo" in c for c in cmds)
+        return any(needs_sudo(c) for c in cmds)
 
     def _launch(self, job):
         if self.s.running:
@@ -89,6 +89,7 @@ class Remote(Engine):
     def poll(self):
         """Pull the runner's state from disk. Returns True if anything the window shows changed."""
         before = self._signature()
+        self.cfg.sync_times()   # "Checked HH:MM" follows checks made by other processes
         data = runstate.read()
         if data:
             self._apply(data)
@@ -107,7 +108,7 @@ class Remote(Engine):
         if job_id != self._job_id:   # a different job: start its log from the top
             self._job_id, self._log_offset, s.log = job_id, 0, []
         s.running, s.steps, s.error = data.get("running"), data.get("steps") or {}, data.get("error")
-        s.built = bool(data.get("built"))
+        s.built = bool(data.get("built")) and self._pending() is not None   # not an old build
         s.progress = tuple(data["progress"]) if data.get("progress") else None
         s.new_generation, s.new_kernel = data.get("new_generation"), data.get("new_kernel") or "?"
         s.packages = tuple(data["packages"]) if data.get("packages") else None

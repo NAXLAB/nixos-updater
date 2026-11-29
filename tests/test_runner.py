@@ -1,10 +1,10 @@
 """The detached runner and the window-side Remote. python -m unittest discover tests"""
-import io, os, signal, subprocess, sys, time, unittest
+import io, os, signal, subprocess, time, unittest
 from pathlib import Path
 
 from test_engine import Base   # also sets the XDG_* env vars before nixos_updater is imported
 
-from nixos_updater import config, runner, runstate  # noqa: E402
+from nixos_updater import runner, runstate  # noqa: E402
 from nixos_updater.remote import Remote  # noqa: E402
 
 ROOT = str(Path(__file__).resolve().parent.parent)
@@ -78,10 +78,22 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.opened, [1])   # the window opens on "Rebuild & Switch?"
 
     def test_finished_switch_with_window_closed_is_a_notification(self):
-        self.cfg.custom = {"switch": "true"}
+        self.cfg.custom = {"build": "mkdir -p result", "switch": "true"}
+        self.run_runner("rebuild")
+        self.opened.clear()
         self.run_runner("switch")
         self.assertIn("Switch complete", self.notify_rec.read_text())
         self.assertEqual(self.opened, [])
+
+    def test_window_does_not_show_a_stale_build_as_ready(self):
+        self.cfg.custom = {"build": "mkdir -p result"}
+        self.run_runner("rebuild")
+        r = Remote(self.cfg, lambda cb: cb("secret"), lambda: None)
+        r.poll()
+        self.assertTrue(r.s.built)
+        (self.dir / "extra.nix").write_text("edited")
+        r.poll()
+        self.assertFalse(r.s.built)
 
     def test_failure_with_window_closed_notifies_and_click_opens(self):
         self.cfg.custom = {"build": "exit 2"}

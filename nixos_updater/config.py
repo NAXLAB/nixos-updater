@@ -3,6 +3,7 @@
 Only commands you have *edited* are stored (`custom`); everything else is
 generated from the working directory, so changing the directory updates them.
 """
+import hashlib
 import json
 import os
 import re
@@ -13,9 +14,13 @@ from pathlib import Path
 
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nixos-updater" / "config.json"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nixos-updater"
-# Copy of flake.lock taken at the last successful switch. It is the baseline
+# Copy of flake.lock taken at the last successful switch, one per flake directory. It is the baseline
 # for "which inputs changed" and the source for Roll Back.
-LOCK_SNAPSHOT = STATE_DIR / "flake.lock.switched"
+def snapshot_path(directory):
+    key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:16]
+    return STATE_DIR / "snapshots" / f"{key}.flake.lock"
+
+
 # A finished build that hasn't been switched to yet (so a later window can offer the switch).
 PENDING_FILE = STATE_DIR / "pending.json"
 # Settings fixed by the NixOS module (programs.nixos-updater.*). Same names as the Config fields below.
@@ -81,9 +86,10 @@ class Config:
         try:
             data = json.loads(CONFIG_FILE.read_text())
         except (OSError, ValueError):
-            return cls()
+            data = {}   # no file yet: still apply the module's settings below
         known = {f.name for f in fields(cls)}
         cfg = cls(**{k: v for k, v in data.items() if k in known})
+        loaded = dict(asdict(cfg))   # what the file said: save() writes only what changes from here
         try:
             managed = json.loads(MANAGED_FILE.read_text())
         except (OSError, ValueError):
@@ -92,6 +98,7 @@ class Config:
             if key in known:
                 setattr(cfg, key, value)
         cfg.managed_keys = frozenset(k for k in managed if k in known)
+        cfg._loaded = {k: v for k, v in loaded.items() if k not in cfg.managed_keys}
         if cfg.check_frequency not in CHECK_FREQUENCIES:   # e.g. "manual" from an older version
             cfg.check_frequency = "weekly"
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.check_time)):
@@ -99,7 +106,31 @@ class Config:
         return cfg
 
     def save(self):
-        """Managed settings are not written back: they come from the module on every load."""
-        data = {k: v for k, v in asdict(self).items() if k not in self.managed_keys}
+        """Write only the settings this process changed, merged into whatever the file holds now, so two
+        processes (window, background check) don't overwrite each other's edits. Managed settings are never
+        written: they come from the module on every load."""
+        mine = {k: v for k, v in asdict(self).items() if k not in self.managed_keys}
+        base = getattr(self, "_loaded", None)
+        changed = mine if base is None else {k: v for k, v in mine.items() if base.get(k) != v}
+        try:
+            data = json.loads(CONFIG_FILE.read_text())
+        except (OSError, ValueError):
+            data = {}
+        data.update(changed)
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_FILE.write_text(json.dumps(data, indent=2))
+        tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        os.replace(tmp, CONFIG_FILE)   # atomic: a reader never sees half a file
+        self._loaded = mine
+
+    def sync_times(self):
+        """Pick up last_check / last_gc written by another process (the runner or background check)."""
+        try:
+            data = json.loads(CONFIG_FILE.read_text())
+        except (OSError, ValueError):
+            return
+        for key in ("last_check", "last_gc"):
+            if isinstance(data.get(key), (int, float)):
+                setattr(self, key, data[key])
+                if getattr(self, "_loaded", None) is not None:
+                    self._loaded[key] = data[key]

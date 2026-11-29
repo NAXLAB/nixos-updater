@@ -35,12 +35,14 @@ NixOS module (installs the app, plus an optional background timer):
 ## How it behaves
 - **Check for Updates** = update command → if flake.lock changed, build → offer switch dialog.
   **Rebuild** = build only. **Rebuild & Switch** = build → offer switch dialog.
-  Switch dialog: *Switch now* / *On next boot* (rewrites `nixos-rebuild switch` to `boot`) / *Not now*.
+  Switch dialog: *Switch now* / *On next boot* (rewrites `nixos-rebuild switch` to `boot`; if your switch command has no such text it refuses rather than switching) / *Not now*.
 - **"Updated" inputs** = flake.lock differs from `~/.local/state/nixos-updater/flake.lock.switched`,
   a copy taken after every successful switch (the first run assumes your current lock is what you're running).
   **Roll Back** restores that copy (you set the command, e.g. `cp ~/.local/state/nixos-updater/flake.lock.switched flake.lock`).
-- **sudo**: there is no terminal, so commands run under bash with `sudo` redefined as `sudo -S -p ""`.
-  The app asks for your password once in a dialog, keeps it in memory only, and feeds it on stdin.
+- **sudo**: there is no terminal, so commands run under bash with `sudo` redefined as `sudo -A`.
+  The app asks for your password once in a dialog and keeps it in memory only. sudo gets it from a private helper
+  (a FIFO in a 0700 temp directory) so it never touches the command's stdin, and only a real `sudo` word counts
+  (`pseudo`, `sudoedit` don't).
   Wrong password → it asks again next run.
 - **Commands:** there are no built-in commands; you enter one for each step under *Update Pipeline* (an empty step
   fails with a message saying so). Example: `nix flake update`, `sudo nixos-rebuild build --flake .#host`,
@@ -74,3 +76,10 @@ NixOS module (installs the app, plus an optional background timer):
   dialog itself.
 - Needs `notify-send` (libnotify >= 0.8 for clickable notifications); the package puts it on PATH.
 - Needs libadwaita >= 1.5 (AlertDialog, AboutDialog) and GTK >= 4.12.
+
+## Safety notes
+- A build is "ready to switch" only while the whole flake directory (not just `flake.lock`) is unchanged since the
+  build. Edit anything afterwards and Switch refuses until you rebuild.
+- Config is saved atomically, writing only the settings that process changed, so the window and the background
+  check don't overwrite each other.
+- The "updated inputs" baseline and Roll Back snapshot are kept per flake directory (`snapshots/` in the state dir).

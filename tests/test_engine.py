@@ -1,5 +1,5 @@
 """GTK-free tests: python -m unittest discover tests"""
-import json, os, stat, sys, tempfile, time, unittest
+import json, os, shutil, stat, sys, tempfile, time, unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -22,13 +22,13 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         (self.dir / "flake.lock").write_text(lock({"nixpkgs": "aaa", "home": "bbb"}))
-        config.LOCK_SNAPSHOT.unlink(missing_ok=True)
+        shutil.rmtree(config.STATE_DIR / 'snapshots', ignore_errors=True)
         config.PENDING_FILE.unlink(missing_ok=True)
         config.MANAGED_FILE.unlink(missing_ok=True)
-        # fake sudo: checks the password on stdin, then runs the command
+        # fake sudo (called as `sudo -A cmd`): asks the SUDO_ASKPASS helper for the password, then runs the command
         bin_dir = Path(tempfile.mkdtemp())
         fake = bin_dir / "sudo"
-        fake.write_text('#!/bin/sh\nshift; shift; shift\nread pw\n[ "$pw" = secret ] || { echo "Sorry, try again." >&2; exit 1; }\nexec "$@"\n')
+        fake.write_text('#!/bin/sh\nshift\npw=$("$SUDO_ASKPASS")\n[ "$pw" = secret ] || { echo "Sorry, try again." >&2; exit 1; }\nexec "$@"\n')
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         # fake notify-send: records its arguments, then behaves as if the notification was clicked
         self.notify_rec = bin_dir / "notify.txt"
@@ -41,6 +41,9 @@ class Base(unittest.TestCase):
         self.offered = 0
         self.pw = "secret"
         self.eng = engine.Engine(self.cfg, lambda: None, self._ask, self._offer)
+
+    def snap(self):
+        return config.snapshot_path(self.dir)
 
     def _ask(self):
         self.asked += 1
@@ -63,7 +66,7 @@ class Base(unittest.TestCase):
 
 class Tests(Base):
     def test_first_run_snapshot_no_changes(self):
-        self.assertTrue(config.LOCK_SNAPSHOT.exists())
+        self.assertTrue(self.snap().exists())
         self.assertEqual(self.eng.s.phase(), "uptodate")
         self.assertFalse(self.eng.s.rollback_available)
 
@@ -97,7 +100,7 @@ class Tests(Base):
         (self.dir / "new.lock").write_text(lock({"nixpkgs": "zzz", "home": "bbb"}))
         self.cfg.custom = {"update": "cp new.lock flake.lock",
                            "build": "echo boom; exit 3",
-                           "rollback": f"cp {config.LOCK_SNAPSHOT} flake.lock"}
+                           "rollback": f"cp {self.snap()} flake.lock"}
         self.run_job("check")
         s = self.eng.s
         self.assertEqual(s.phase(), "error")
@@ -229,6 +232,7 @@ class Tests(Base):
 
     def test_module_settings_win_and_are_not_saved(self):
         config.MANAGED_FILE.write_text(json.dumps({"auto_build": False, "check_frequency": "daily", "bogus": 1}))
+        config.CONFIG_FILE.unlink(missing_ok=True)
         c = config.Config.load()
         self.assertFalse(c.auto_build)
         self.assertEqual(c.check_frequency, "daily")
@@ -240,9 +244,57 @@ class Tests(Base):
         self.assertNotIn("auto_build", json.loads(config.CONFIG_FILE.read_text()))
 
     def test_boot_mode_rewrites_command(self):
-        self.cfg.custom = {"switch": "echo nixos-rebuild switch --flake x"}
+        self.cfg.custom = {"build": "mkdir -p result", "switch": "echo nixos-rebuild switch --flake x"}
+        self.run_job("rebuild")
         self.run_job("switch_boot")
         self.assertIn("$ echo nixos-rebuild boot --flake x", self.eng.s.log)
+
+    def test_boot_mode_refuses_when_it_cannot_derive_a_boot_command(self):
+        marker = self.dir / "ran"
+        self.cfg.custom = {"build": "mkdir -p result", "switch": f"touch {marker}"}
+        self.run_job("rebuild")
+        self.run_job("switch_boot")
+        self.assertIn("On next boot", self.eng.s.error)
+        self.assertFalse(marker.exists())   # must not have switched
+
+    def test_password_goes_to_sudo_only(self):
+        # "pseudo" / "sudoedit" are not sudo; the command's stdin is empty either way
+        self.cfg.custom = {"update": "echo pseudo sudoedit; cat; echo end"}
+        self.run_job("check")
+        self.assertEqual(self.asked, 0)
+        self.cfg.custom = {"update": "sudo cat; echo end"}
+        self.run_job("check")
+        self.assertNotIn("secret", "\n".join(self.eng.s.log))
+        self.assertIn("end", self.eng.s.log)
+
+    def test_switch_refused_when_files_changed_after_build(self):
+        marker = self.dir / "ran"
+        self.cfg.custom = {"build": "mkdir -p result", "switch": f"touch {marker}"}
+        self.run_job("rebuild")
+        self.assertTrue(self.eng.s.built)
+        (self.dir / "configuration.nix").write_text("changed after review")
+        self.run_job("switch")
+        self.assertIn("Rebuild first", self.eng.s.error)
+        self.assertFalse(marker.exists())
+
+    def test_config_save_merges_changes_from_other_processes(self):
+        c1 = config.Config.load(); c1.save()
+        c2 = config.Config.load()
+        c2.last_check = 123.0; c2.save()          # e.g. the background check
+        c1.gc_days = 7; c1.save()                 # the window, which loaded earlier
+        c3 = config.Config.load()
+        self.assertEqual((c3.last_check, c3.gc_days), (123.0, 7))
+        c1.sync_times()
+        self.assertEqual(c1.last_check, 123.0)
+
+    def test_snapshots_are_per_directory(self):
+        other = Path(tempfile.mkdtemp())
+        (other / "flake.lock").write_text(lock({"nixpkgs": "zzz"}))
+        eng2 = engine.Engine(config.Config(directory=str(other)), lambda: None, self._ask, self._offer)
+        self.assertNotEqual(config.snapshot_path(self.dir), config.snapshot_path(other))
+        self.assertFalse(eng2.s.rollback_available)
+        self.assertEqual(engine.read_lock(config.snapshot_path(other))["nixpkgs"], "zzz")
+        self.assertEqual(engine.read_lock(self.snap())["nixpkgs"], "aaa")
 
     def test_config_roundtrip_and_defaults(self):
         self.cfg.custom = {"update": "x"}
