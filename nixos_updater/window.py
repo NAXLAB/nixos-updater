@@ -104,7 +104,7 @@ STEP_ICONS = {  # pipeline row status -> (icon, css class)
     "done": ("object-select-symbolic", "success"),
     "failed": ("dialog-error-symbolic", "error"),
 }
-PIPELINE = [("update", "Update"), ("build", "Build"), ("switch", "Switch")]
+PIPELINE = [("update", "Update"), ("build", "Build")]
 
 
 def icon_button(icon, tooltip, callback):
@@ -125,7 +125,7 @@ class Window(Adw.ApplicationWindow):
         super().__init__(application=app, title="NixOS Updater", default_width=640, default_height=900)
         self.cfg = cfg
         self.window_lock = runstate.hold_window_lock()   # tells the runner a window is open
-        self.engine = Remote(cfg, self._ask_password, self._show_switch_dialog)
+        self.engine = Remote(cfg, self._show_switch_dialog)
         self._log_shown = 0
         self._pulse_id = 0
         self._inputs_sig = None
@@ -396,8 +396,10 @@ class Window(Adw.ApplicationWindow):
     # ====================================================================
     def _build_pipeline(self):
         group = Adw.PreferencesGroup(title="Update Pipeline",
-                                     description="Enter the command for each step; they run with bash in the "
-                                                 "directory above. `sudo` asks for your password in a dialog.")
+                                     description="Enter the command for each step; they run as you, with bash, in the "
+                                                 "directory above. The build must leave ./result pointing at the "
+                                                 "system. Switching is built in and asks for authentication through "
+                                                 "your desktop (polkit).")
         self.cmd_rows = {}
         group.add(self._build_directory())
         for key, title in PIPELINE:
@@ -592,21 +594,8 @@ class Window(Adw.ApplicationWindow):
         self.last_line.set_markup(markup)
 
     # ====================================================================
-    # Dialogs: sudo password and "switch now?"
+    # Dialogs: "switch now?"
     # ====================================================================
-    def _ask_password(self, callback):
-        """Show the password dialog, then call callback(password), or callback(None) if cancelled."""
-        entry = Gtk.PasswordEntry(show_peek_icon=True, activates_default=True)
-        dialog = Adw.AlertDialog.new("Authentication Required", "Enter your password to run commands with sudo.")
-        dialog.set_extra_child(entry)
-        dialog.add_response("cancel", "Cancel")
-        dialog.add_response("ok", "Continue")
-        dialog.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("ok")
-        dialog.set_close_response("cancel")
-        dialog.connect("response", lambda _d, response: callback(entry.get_text() if response == "ok" else None))
-        dialog.present(self)
-
     def _prompt_pending(self):
         """Opened from a notification: go straight to the confirmation that is waiting."""
         phase = self.engine.s.phase()

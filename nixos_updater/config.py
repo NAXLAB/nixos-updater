@@ -33,7 +33,7 @@ GC_DAYS = [7, 14, 30, 60, 90]
 
 
 # The pipeline steps. They have no built-in commands: you enter your own under "Update Pipeline".
-COMMAND_KEYS = ("update", "build", "switch", "rollback")
+COMMAND_KEYS = ("update", "build", "rollback")
 CHECK_TIMES = [f"{h:02d}:00" for h in range(24)]   # on the hour: the timer wakes up hourly
 PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}
 
@@ -41,7 +41,7 @@ PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}
 @dataclass
 class Config:
     directory: str = str(Path.home() / "nixos-config")
-    custom: dict = field(default_factory=dict)   # step -> command ("update", "build", "switch", "rollback")
+    custom: dict = field(default_factory=dict)   # step -> command ("update", "build", "rollback")
     auto_update: bool = True                     # run the background check on the schedule below
     check_frequency: str = "weekly"
     check_time: str = "03:00"                    # time of day the background check may start (HH:MM)
@@ -61,9 +61,6 @@ class Config:
     # -- commands ---------------------------------------------------------
     def command(self, key):
         return self.custom.get(key, "")
-
-    def gc_command(self):
-        return f"sudo nix-collect-garbage --delete-older-than {self.gc_days}d"
 
     # -- schedules --------------------------------------------------------
     def check_due(self, now=None):

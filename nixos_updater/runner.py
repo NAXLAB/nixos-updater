@@ -5,11 +5,11 @@ It publishes its state through runstate.py, which the window reads. When it fini
 it brings the next step to you: it opens the window on the confirm dialog (rebuild / switch), or sends a
 notification (switch done, or something failed).
 
-The sudo password arrives on stdin (one line), never on disk or in the command line.
+Switching and garbage collection go through the polkit helper: polkit shows the authentication dialog,
+so this process never handles a password.
 """
 import os
 import signal
-import sys
 import time
 
 from . import runstate
@@ -44,7 +44,7 @@ class Writer:
             "running": s.running, "steps": steps, "error": s.error, "built": s.built, "progress": s.progress,
             "new_generation": s.new_generation, "new_kernel": s.new_kernel, "packages": s.packages,
             "build_seconds": s.build_seconds, "offer": bool(self.offers),
-            "password_rejected": self.eng.password_rejected, "updated": time.time()})
+            "updated": time.time()})
 
 
 def aftermath(eng, job):
@@ -67,11 +67,9 @@ def aftermath(eng, job):
         open_ui()   # the window opens on the confirm-switch / confirm-rebuild dialog
 
 
-def main(cfg, job, job_id, stdin=None):
-    password = (stdin or sys.stdin).readline().rstrip("\n") or None
+def main(cfg, job, job_id):
     offers = []
-    eng = Engine(cfg, on_change=lambda: None, ask_password=lambda: password,
-                 offer_switch=lambda: offers.append(1))
+    eng = Engine(cfg, on_change=lambda: None, offer_switch=lambda: offers.append(1))
     writer = Writer(eng, job, job_id, offers)
     signal.signal(signal.SIGTERM, lambda *_: eng.cancel())   # the window's Cancel button
     eng.start(job)

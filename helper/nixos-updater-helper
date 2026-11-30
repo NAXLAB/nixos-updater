@@ -1,0 +1,91 @@
+#!@python@ -I
+"""The only code in NixOS Updater that runs as root.
+
+It is started through pkexec (polkit asks the user to authenticate) and does exactly two things:
+
+    nixos-updater-helper activate switch|boot /nix/store/<hash>-nixos-system-<name>
+    nixos-updater-helper gc <days>
+
+It takes no commands, no flags and no environment from the caller (pkexec clears it). Everything it is
+given is checked before use. Standard library only, so it can be read in one sitting.
+"""
+import os
+import re
+import stat
+import subprocess
+import sys
+
+STORE = "/nix/store"
+ROOT_UID = 0
+PROFILE = "/nix/var/nix/profiles/system"
+BIN = "/run/current-system/sw/bin"   # pkexec gives us a minimal PATH, so tools are named in full
+LOCALE_ARCHIVE = "/run/current-system/sw/lib/locale/locale-archive"
+NIX_BASE32 = "0123456789abcdfghijklmnpqrsvwxyz"
+SYSTEM_NAME = re.compile(rf"[{NIX_BASE32}]{{32}}-nixos-system-[A-Za-z0-9._+-]+")
+
+
+class Refused(Exception):
+    pass
+
+
+def check_system_path(path):
+    """A finished NixOS system in the store, owned by root and not writable by anyone else."""
+    if not isinstance(path, str) or os.path.realpath(path) != path:
+        raise Refused("not a canonical path")
+    if os.path.dirname(path) != STORE or not SYSTEM_NAME.fullmatch(os.path.basename(path)):
+        raise Refused("not a nixos-system path in the Nix store")
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != ROOT_UID or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise Refused("not a root-owned store directory")
+    switch = os.path.join(path, "bin", "switch-to-configuration")
+    if not os.access(switch, os.X_OK) or not os.path.realpath(switch).startswith(STORE + "/"):
+        raise Refused("no switch-to-configuration in it")
+    return switch
+
+
+def activate(mode, path, run=subprocess.run):
+    switch = check_system_path(path)
+    print(f"Setting the system profile to {path}", flush=True)
+    rc = run([f"{BIN}/nix-env", "-p", PROFILE, "--set", path]).returncode
+    if rc:
+        return rc
+    print(f"switch-to-configuration {mode}", flush=True)
+    env = {"PATH": f"{BIN}:/run/wrappers/bin"}
+    if os.path.exists(LOCALE_ARCHIVE):
+        env["LOCALE_ARCHIVE"] = LOCALE_ARCHIVE
+    systemd_run = f"{BIN}/systemd-run"
+    if os.path.exists(systemd_run):
+        # Like nixos-rebuild: run it as its own transient service, so it finishes even if our parents are
+        # restarted halfway through (activation restarts units).
+        cmd = [systemd_run, "-E", "LOCALE_ARCHIVE", "--collect", "--no-ask-password", "--pipe", "--quiet",
+               "--service-type=exec", "--unit=nixos-updater-switch-to-configuration", "--wait", switch, mode]
+    else:
+        cmd = [switch, mode]
+    return run(cmd, env=env).returncode
+
+
+def collect_garbage(days, run=subprocess.run):
+    if not re.fullmatch(r"[0-9]{1,4}", days) or not 1 <= int(days) <= 3650:
+        raise Refused("days must be a number from 1 to 3650")
+    return run([f"{BIN}/nix-collect-garbage", "--delete-older-than", f"{int(days)}d"],
+               env={"PATH": f"{BIN}:/run/wrappers/bin"}).returncode
+
+
+def main(argv, run=subprocess.run):
+    if os.geteuid() != 0:
+        print("nixos-updater-helper must run as root (through pkexec).", file=sys.stderr)
+        return 2
+    try:
+        if len(argv) == 4 and argv[1] == "activate" and argv[2] in ("switch", "boot"):
+            return activate(argv[2], argv[3], run)
+        if len(argv) == 3 and argv[1] == "gc":
+            return collect_garbage(argv[2], run)
+        print("usage: nixos-updater-helper activate switch|boot STORE_PATH | gc DAYS", file=sys.stderr)
+        return 2
+    except (Refused, OSError) as e:
+        print(f"Refused: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

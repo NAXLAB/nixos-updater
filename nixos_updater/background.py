@@ -2,7 +2,7 @@
 
 Updates the flake (and builds, if auto-build is on), then sends a desktop notification. Clicking it opens
 the app with --prompt, which lands on the confirm-build or confirm-switch dialog. Nothing is ever switched
-without that confirmation, and `sudo` is skipped here (see engine.HEADLESS_SHIM).
+without that confirmation, and nothing here needs root.
 """
 import os
 import shutil
@@ -71,7 +71,7 @@ launch_ui = open_ui   # the service ends right away; the window lives in its own
 def run(cfg, launch=launch_ui):
     if not cfg.command("update").strip():   # nothing configured yet: stay quiet instead of failing every period
         return 0
-    eng = Engine(cfg, on_change=lambda: None, ask_password=lambda: None, offer_switch=lambda: None, headless=True)
+    eng = Engine(cfg, on_change=lambda: None, offer_switch=lambda: None, headless=True)
     eng.start("check")
     eng.thread.join()
     s = eng.s

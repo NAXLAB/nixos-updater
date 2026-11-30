@@ -1,5 +1,5 @@
 """The detached runner and the window-side Remote. python -m unittest discover tests"""
-import io, os, signal, subprocess, time, unittest
+import os, signal, subprocess, time, unittest
 from pathlib import Path
 
 from test_engine import Base   # also sets the XDG_* env vars before nixos_updater is imported
@@ -41,8 +41,8 @@ class RunnerBase(Base):
         if self.window_lock:
             self.window_lock.close()
 
-    def run_runner(self, job, stdin="secret\n"):
-        return runner.main(self.cfg, job, "t1", stdin=io.StringIO(stdin))
+    def run_runner(self, job):
+        return runner.main(self.cfg, job, "t1")
 
     def open_window(self):
         self.window_lock = runstate.hold_window_lock()
@@ -55,7 +55,7 @@ class RunnerBase(Base):
 class RunnerTests(RunnerBase):
     def test_publishes_state_and_opens_the_window_when_closed(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_runner("check")
         d = runstate.read()
         self.assertTrue(d["finished"] and d["built"] and d["offer"])
@@ -66,7 +66,7 @@ class RunnerTests(RunnerBase):
     def test_open_window_shows_the_dialog_itself(self):
         self.open_window()
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_runner("check")
         self.assertEqual(self.opened, [])
 
@@ -78,7 +78,7 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.opened, [1])   # the window opens on "Rebuild & Switch?"
 
     def test_finished_switch_with_window_closed_is_a_notification(self):
-        self.cfg.custom = {"build": "mkdir -p result", "switch": "true"}
+        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_runner("rebuild")
         self.opened.clear()
         self.run_runner("switch")
@@ -86,9 +86,9 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.opened, [])
 
     def test_window_does_not_show_a_stale_build_as_ready(self):
-        self.cfg.custom = {"build": "mkdir -p result"}
+        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_runner("rebuild")
-        r = Remote(self.cfg, lambda cb: cb("secret"), lambda: None)
+        r = Remote(self.cfg, lambda: None)
         r.poll()
         self.assertTrue(r.s.built)
         (self.dir / "extra.nix").write_text("edited")
@@ -110,10 +110,10 @@ class RunnerTests(RunnerBase):
 
 
 class RemoteTests(RunnerBase):
-    def remote(self, ask=None, offers=None):
+    def remote(self, offers=None):
         self.cfg.save()   # the runner process reads the config from disk
         offers = offers if offers is not None else []
-        return Remote(self.cfg, ask or (lambda cb: cb("secret")), lambda: offers.append(1))
+        return Remote(self.cfg, lambda: offers.append(1))
 
     def finish(self, r):
         self.assertTrue(wait_for(lambda: (r.poll() or True) and self.finished()), "runner did not finish")
@@ -136,7 +136,7 @@ class RemoteTests(RunnerBase):
     def test_job_runs_in_a_detached_process_and_the_window_sees_it(self):
         self.open_window()   # a window is open: it should show the confirm dialog itself
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo '[1/2 built] x'; mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo '[1/2 built] x'; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         offers = []
         r = self.remote(offers=offers)
         r.start("check")
@@ -149,7 +149,7 @@ class RemoteTests(RunnerBase):
 
     def test_job_survives_the_window_and_a_new_window_picks_it_up(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "sleep 1; mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "sleep 1; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         first = self.remote()
         first.start("check")
         del first   # "close the window" while the job runs (nothing of it is left but its files)
@@ -169,42 +169,6 @@ class RemoteTests(RunnerBase):
         self.assertIsNone(r.s.running)
         self.assertIsNone(r.s.error)
         self.assertIn("Cancelled.", r.s.log)
-
-    def test_sudo_password_round_trip(self):
-        self.open_window()
-        self.cfg.custom = {"build": "sudo true"}
-        r = self.remote()
-        r.start("rebuild")
-        self.finish(r)
-        self.assertIsNone(r.s.error, r.s.log)
-
-    def test_wrong_password_is_forgotten(self):
-        self.open_window()
-        self.cfg.custom = {"build": "sudo true"}
-        r = self.remote(ask=lambda cb: cb("wrong"))
-        r.start("rebuild")
-        self.finish(r)
-        self.assertIsNotNone(r.s.error)
-        self.assertIsNone(r._password)
-
-    def test_cancelled_password_dialog_starts_nothing(self):
-        self.cfg.custom = {"build": "sudo true"}
-        r = self.remote(ask=lambda cb: cb(None))
-        r.start("rebuild")
-        self.assertIsNone(r.s.running)
-        self.assertIsNone(runstate.read())
-
-    def test_password_is_only_needed_when_a_step_uses_sudo(self):
-        self.cfg.custom = {"update": "nix flake update", "build": "sudo nixos-rebuild build",
-                           "switch": "sudo nixos-rebuild switch", "rollback": "cp a b"}
-        r = self.remote()
-        self.cfg.auto_build = False
-        self.assertFalse(r._needs_sudo("check"))      # update only
-        self.assertFalse(r._needs_sudo("rollback"))
-        self.assertTrue(r._needs_sudo("switch"))
-        self.assertTrue(r._needs_sudo("rebuild"))
-        self.cfg.auto_build = True
-        self.assertTrue(r._needs_sudo("check"))       # a check that also builds needs the build's sudo
 
     def test_dead_runner_is_noticed(self):
         dead = subprocess.Popen(["true"])

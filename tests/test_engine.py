@@ -18,6 +18,9 @@ def lock(revs):
     return json.dumps({"nodes": nodes, "root": "root", "version": 7})
 
 
+BUILD = "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -25,11 +28,16 @@ class Base(unittest.TestCase):
         shutil.rmtree(config.STATE_DIR / 'snapshots', ignore_errors=True)
         config.PENDING_FILE.unlink(missing_ok=True)
         config.MANAGED_FILE.unlink(missing_ok=True)
-        # fake sudo (called as `sudo -A cmd`): asks the SUDO_ASKPASS helper for the password, then runs the command
+        # fake pkexec: records its arguments; exits with the status in pkexec.rc (default 0)
         bin_dir = Path(tempfile.mkdtemp())
-        fake = bin_dir / "sudo"
-        fake.write_text('#!/bin/sh\nshift\npw=$("$SUDO_ASKPASS")\n[ "$pw" = secret ] || { echo "Sorry, try again." >&2; exit 1; }\n[ "$1" = -v ] && exit 0\nexec "$@"\n')
+        self.pkexec_rec, self.pkexec_rc = bin_dir / "pkexec.txt", bin_dir / "pkexec.rc"
+        fake = bin_dir / "pkexec"
+        fake.write_text(f'#!/bin/sh\necho "$@" >> {self.pkexec_rec}\n[ -f {self.pkexec_rc} ] && exit $(cat {self.pkexec_rc})\nexit 0\n')
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        os.environ["NIXOS_UPDATER_HELPER"] = "/fake/nixos-updater-helper"
+        self.addCleanup(os.environ.pop, "NIXOS_UPDATER_HELPER", None)
+        os.environ["NIX_STORE_DIR"] = os.path.realpath(self.dir)   # tests can't write to /nix/store: the flake dir is the "store"
+        self.addCleanup(os.environ.pop, "NIX_STORE_DIR", None)
         # fake notify-send: records its arguments, then behaves as if the notification was clicked
         self.notify_rec = bin_dir / "notify.txt"
         notify = bin_dir / "notify-send"
@@ -41,17 +49,11 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, bin_dir, True)
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.cfg = config.Config(directory=str(self.dir))
-        self.asked = 0
         self.offered = 0
-        self.pw = "secret"
-        self.eng = engine.Engine(self.cfg, lambda: None, self._ask, self._offer)
+        self.eng = engine.Engine(self.cfg, lambda: None, self._offer)
 
     def snap(self):
         return config.snapshot_path(self.dir)
-
-    def _ask(self):
-        self.asked += 1
-        return self.pw
 
     def _offer(self):
         self.offered += 1
@@ -81,26 +83,6 @@ class Tests(Base):
         self.assertEqual(self.eng.s.phase(), "uptodate")
         self.assertFalse(self.eng.s.rollback_available)
 
-    def test_check_builds_offers_switches(self):
-        (self.dir / "new.lock").write_text(lock({"nixpkgs": "ccc", "home": "bbb"}))
-        self.cfg.custom = {"update": "sudo cp new.lock flake.lock",
-                           "build": "echo '[3/10 built]'; mkdir -p result",
-                           "switch": "sudo true"}
-        self.run_job("check")
-        s = self.eng.s
-        self.assertIsNone(s.error, s.log)
-        self.assertEqual(s.phase(), "ready")
-        self.assertEqual(self.offered, 1)
-        self.assertEqual(s.progress, (3, 10))
-        self.assertEqual([i.name for i in s.inputs if i.changed], ["nixpkgs"])
-        self.assertTrue(s.rollback_available)
-        self.assertEqual(self.asked, 1)
-        self.run_job("switch")
-        self.assertIsNone(s.error, s.log)
-        self.assertEqual(s.phase(), "uptodate")
-        self.assertFalse(s.rollback_available)
-        self.assertEqual(self.asked, 1)   # password cached
-
     def test_no_changes_skips_build(self):
         self.cfg.custom = {"update": "true", "build": "false"}
         self.run_job("check")
@@ -121,20 +103,6 @@ class Tests(Base):
         self.run_job("rollback")
         self.assertEqual(s.phase(), "uptodate")
 
-    def test_wrong_password_cleared(self):
-        self.pw = "nope"
-        self.cfg.custom = {"build": "sudo true"}
-        self.run_job("rebuild")
-        self.assertEqual(self.eng.s.phase(), "error")
-        self.assertIsNone(self.eng._password)
-
-    def test_password_dialog_cancel(self):
-        self.pw = None
-        self.cfg.custom = {"build": "sudo true"}
-        self.run_job("rebuild")
-        self.assertIsNone(self.eng.s.error)
-        self.assertEqual(self.eng.s.steps, {"build": "idle"})
-
     def test_cancel_running(self):
         self.cfg.custom = {"build": "sleep 30"}
         self.eng.start("rebuild")
@@ -146,20 +114,6 @@ class Tests(Base):
             time.sleep(0.1)
         self.assertIsNone(self.eng.s.running)
         self.assertIsNone(self.eng.s.error)
-
-    def test_cancel_sudo_command(self):
-        # the sudo'd command must also die (via `sudo pkill -s`), not just our bash
-        self.cfg.custom = {"build": "sudo sleep 30"}
-        self.eng.start("rebuild")
-        self.wait_for_step("build")
-        time.sleep(0.3)   # let sudo hand over to the command
-        self.eng.cancel()
-        for _ in range(100):
-            if not self.eng.s.running:
-                break
-            time.sleep(0.1)
-        self.assertIsNone(self.eng.s.running)
-        self.assertIn("Cancelled.", self.eng.s.log)
 
     def test_auto_build_off_stops_after_update(self):
         self.new_lock()
@@ -174,18 +128,18 @@ class Tests(Base):
 
     def test_pending_build_survives_a_new_engine(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("check")
         self.assertEqual(self.eng.s.phase(), "ready")
-        again = engine.Engine(self.cfg, lambda: None, self._ask, self._offer)   # e.g. the window opened later
+        again = engine.Engine(self.cfg, lambda: None, self._offer)   # e.g. the window opened later
         self.assertEqual(again.s.phase(), "ready")
         self.assertEqual(again.s.new_generation, self.eng.s.new_generation)
         (self.dir / "flake.lock").write_text(lock({"nixpkgs": "other", "home": "bbb"}))   # lock moved on
-        self.assertEqual(engine.Engine(self.cfg, lambda: None, self._ask, self._offer).s.phase(), "updates")
+        self.assertEqual(engine.Engine(self.cfg, lambda: None, self._offer).s.phase(), "updates")
 
     def test_check_does_not_rebuild_a_finished_build(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("check")
         self.cfg.custom["update"] = "true"
         self.cfg.custom["build"] = "false"      # would fail if it ran again
@@ -194,21 +148,11 @@ class Tests(Base):
         self.assertEqual(self.eng.s.phase(), "ready")
         self.assertEqual(self.offered, 2)
 
-    def test_headless_has_no_password_and_no_sudo(self):
-        self.new_lock()
-        self.cfg.custom = {"update": "sudo cp new.lock flake.lock", "build": "mkdir -p result"}
-        eng = engine.Engine(self.cfg, lambda: None, self._ask, self._offer, headless=True)
-        eng.start("check")
-        eng.thread.join()
-        self.assertIsNone(eng.s.error, eng.s.log)
-        self.assertEqual(self.asked, 0)
-        self.assertEqual(eng.s.phase(), "ready")
-
     def test_second_run_is_refused_while_one_is_running(self):
         self.cfg.custom = {"build": "sleep 2"}
         self.eng.start("rebuild")
         time.sleep(0.4)
-        other = engine.Engine(self.cfg, lambda: None, self._ask, self._offer, headless=True)
+        other = engine.Engine(self.cfg, lambda: None, self._offer, headless=True)
         other.start("check")
         other.thread.join()
         self.assertTrue(other.busy)
@@ -217,7 +161,7 @@ class Tests(Base):
 
     def test_background_notifies_and_click_opens_ui(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         launched = []
         background.run(self.cfg, launch=lambda: launched.append(1))
         self.assertIn("Ready to switch", self.notify_rec.read_text())
@@ -255,33 +199,9 @@ class Tests(Base):
         c.save()
         self.assertNotIn("auto_build", json.loads(config.CONFIG_FILE.read_text()))
 
-    def test_boot_mode_rewrites_command(self):
-        self.cfg.custom = {"build": "mkdir -p result", "switch": "echo nixos-rebuild switch --flake x"}
-        self.run_job("rebuild")
-        self.run_job("switch_boot")
-        self.assertIn("$ echo nixos-rebuild boot --flake x", self.eng.s.log)
-
-    def test_boot_mode_refuses_when_it_cannot_derive_a_boot_command(self):
-        marker = self.dir / "ran"
-        self.cfg.custom = {"build": "mkdir -p result", "switch": f"touch {marker}"}
-        self.run_job("rebuild")
-        self.run_job("switch_boot")
-        self.assertIn("On next boot", self.eng.s.error)
-        self.assertFalse(marker.exists())   # must not have switched
-
-    def test_password_goes_to_sudo_only(self):
-        # "pseudo" / "sudoedit" are not sudo; the command's stdin is empty either way
-        self.cfg.custom = {"update": "echo pseudo sudoedit; cat; echo end"}
-        self.run_job("check")
-        self.assertEqual(self.asked, 0)
-        self.cfg.custom = {"update": "sudo cat; echo end"}
-        self.run_job("check")
-        self.assertNotIn("secret", "\n".join(self.eng.s.log))
-        self.assertIn("end", self.eng.s.log)
-
     def test_switch_refused_when_files_changed_after_build(self):
         marker = self.dir / "ran"
-        self.cfg.custom = {"build": "mkdir -p result", "switch": f"touch {marker}"}
+        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertTrue(self.eng.s.built)
         (self.dir / "configuration.nix").write_text("changed after review")
@@ -302,7 +222,7 @@ class Tests(Base):
     def test_snapshots_are_per_directory(self):
         other = Path(tempfile.mkdtemp())
         (other / "flake.lock").write_text(lock({"nixpkgs": "zzz"}))
-        eng2 = engine.Engine(config.Config(directory=str(other)), lambda: None, self._ask, self._offer)
+        eng2 = engine.Engine(config.Config(directory=str(other)), lambda: None, self._offer)
         self.assertNotEqual(config.snapshot_path(self.dir), config.snapshot_path(other))
         self.assertFalse(eng2.s.rollback_available)
         self.assertEqual(engine.read_lock(config.snapshot_path(other))["nixpkgs"], "zzz")
@@ -355,10 +275,108 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ReviewTwoTests(Base):
-    def test_cancel_is_ignored_while_switching(self):
-        self.cfg.custom = {"build": "mkdir -p result", "switch": "sleep 1; touch switched"}
+class PolkitTests(Base):
+    def pkexec_calls(self):
+        return self.pkexec_rec.read_text().splitlines() if self.pkexec_rec.exists() else []
+
+    def build(self):
+        self.cfg.custom = {"build": BUILD}
         self.run_job("rebuild")
+        self.assertIsNone(self.eng.s.error, self.eng.s.log)
+
+    def test_check_builds_offers_then_switch_goes_through_the_helper(self):
+        (self.dir / "new.lock").write_text(lock({"nixpkgs": "ccc", "home": "bbb"}))
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo '[3/10 built]'; " + BUILD}
+        self.run_job("check")
+        s = self.eng.s
+        self.assertIsNone(s.error, s.log)
+        self.assertEqual((s.phase(), self.offered, s.progress), ("ready", 1, (3, 10)))
+        self.assertEqual(self.pkexec_calls(), [])   # nothing privileged yet
+        self.run_job("switch")
+        self.assertIsNone(s.error, s.log)
+        system = os.path.realpath(self.dir / "result")
+        self.assertEqual(self.pkexec_calls(), [f"/fake/nixos-updater-helper activate switch {system}"])
+        self.assertEqual(s.phase(), "uptodate")
+        self.assertFalse(s.rollback_available)
+
+    def test_on_next_boot_uses_the_boot_mode(self):
+        self.build()
+        self.run_job("switch_boot")
+        self.assertRegex(self.pkexec_calls()[0], r"activate boot .*h-nixos-system-x$")
+        self.assertIn("Staged for the next boot.", self.eng.s.log)
+
+    def test_switch_activates_exactly_the_reviewed_path(self):
+        self.build()
+        reviewed = os.path.realpath(self.dir / "result")
+        os.makedirs(self.dir / "h-nixos-system-other")
+        (self.dir / "result").unlink()
+        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-other")   # ./result swapped after review
+        self.run_job("switch")
+        self.assertIn("Rebuild first", self.eng.s.error)
+        self.assertEqual(self.pkexec_calls(), [])
+        self.assertNotEqual(reviewed, os.path.realpath(self.dir / "result"))
+
+    def test_build_must_leave_a_system_in_result(self):
+        self.cfg.custom = {"build": "mkdir -p result"}   # a plain directory, not a system link
+        self.run_job("rebuild")
+        self.assertIn("./result pointing at the built NixOS system", self.eng.s.error)
+        self.assertFalse(self.eng.s.built)
+
+    def test_dismissed_authentication_is_a_cancel_not_an_error(self):
+        self.build()
+        self.pkexec_rc.write_text("126")
+        self.run_job("switch")
+        s = self.eng.s
+        self.assertIsNone(s.error)
+        self.assertIn("Cancelled.", s.log)
+        self.assertTrue(s.built)   # still waiting: you can try again
+        self.assertEqual(s.steps["switch"], "idle")
+
+    def test_denied_authentication_explains_the_agent(self):
+        self.build()
+        self.pkexec_rc.write_text("127")
+        self.run_job("switch")
+        self.assertIn("authentication agent", self.eng.s.error)
+        self.assertTrue(self.eng.s.built)
+
+    def test_failed_switch_keeps_the_build_and_the_baseline(self):
+        self.build()
+        self.pkexec_rc.write_text("1")
+        self.run_job("switch")
+        self.assertIn("exit status 1", self.eng.s.error)
+        self.assertTrue(self.eng.s.built)
+
+    def test_headless_never_asks_for_authentication(self):
+        eng = engine.Engine(self.cfg, lambda: None, self._offer, headless=True)
+        self.build()
+        eng.refresh(); eng._load_pending()
+        eng.start("switch")
+        eng.thread.join()
+        self.assertIn("polkit helper", eng.s.error)
+        self.assertEqual(self.pkexec_calls(), [])
+
+    def test_missing_helper_is_explained(self):
+        self.build()
+        del os.environ["NIXOS_UPDATER_HELPER"]
+        self.run_job("switch")
+        self.assertIn("polkit helper", self.eng.s.error)
+
+    def test_garbage_collection_goes_through_the_helper_after_a_switch(self):
+        self.build()
+        self.cfg.gc_enabled, self.cfg.gc_days = True, 14
+        self.run_job("switch")
+        self.assertEqual(self.pkexec_calls()[1], "/fake/nixos-updater-helper gc 14")
+        self.assertGreater(self.cfg.last_gc, 0)
+
+    def test_user_commands_have_no_sudo(self):
+        self.cfg.custom = {"update": "sudo true; echo after"}
+        self.run_job("check")
+        self.assertIn("sudo is not available", "\n".join(self.eng.s.log))
+
+    def test_cancel_is_ignored_while_switching(self):
+        self.build()
+        slow = self.pkexec_rec.parent / "pkexec"
+        slow.write_text("#!/bin/sh\nsleep 1\ntouch " + str(self.dir / "switched") + "\n")
         self.eng.start("switch")
         self.wait_for_step("switch")
         self.eng.cancel()
@@ -366,10 +384,11 @@ class ReviewTwoTests(Base):
             if not self.eng.s.running:
                 break
             time.sleep(0.05)
-        self.assertIsNone(self.eng.s.error)
         self.assertTrue((self.dir / "switched").exists())
         self.assertNotIn("Cancelled.", self.eng.s.log)
 
+
+class ReviewTwoTests(Base):
     def test_missing_directory_is_an_error_not_silence(self):
         self.cfg.directory = str(self.dir / "nope")
         self.cfg.custom = {"update": "true"}
@@ -385,51 +404,13 @@ class ReviewTwoTests(Base):
         self.assertIsNone(self.eng.s.running)
 
     def test_files_changed_during_build_are_rejected(self):
-        self.cfg.custom = {"build": "echo x > added.nix; mkdir -p result", "switch": "true"}
+        self.cfg.custom = {"build": "echo x > added.nix; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertIn("changed during the build", self.eng.s.error)
         self.assertFalse(self.eng.s.built)
 
-    def test_wrong_password_costs_one_attempt_and_is_not_read_from_output(self):
-        self.pw = "wrong"
-        self.cfg.custom = {"build": "echo 'Sorry, try again.'; mkdir -p result"}
-        self.run_job("rebuild")   # no sudo here: that text in a build log is just text
-        self.assertIsNone(self.eng.s.error)
-        self.assertFalse(self.eng.password_rejected)
-        self.cfg.custom = {"build": "sudo true"}
-        self.run_job("rebuild")
-        self.assertTrue(self.eng.password_rejected)
-        self.assertIn("did not accept", self.eng.s.error)
-
-    def test_sudo_retries_get_no_password(self):
-        # a second askpass call for the same sudo (a retry) must come back empty
-        self.eng._password = "secret"
-        self.eng._askpass_start()
-        _d, script, _s, _t, _f, ticket = self.eng._askpass
-        try:
-            Path(ticket).touch()
-            first = engine.subprocess.run([script], capture_output=True, text=True, timeout=5)
-            second = engine.subprocess.run([script], capture_output=True, text=True, timeout=5)
-        finally:
-            self.eng._askpass_stop()
-        self.assertEqual(first.stdout.strip(), "secret")
-        self.assertEqual((second.returncode, second.stdout), (1, ""))
-
-    def test_askpass_is_not_in_the_commands_environment(self):
-        self.cfg.custom = {"build": "echo ASK=${SUDO_ASKPASS:-none}; mkdir -p result"}
-        self.run_job("rebuild")
-        self.assertIn("ASK=none", self.eng.s.log)
-
-    def test_headless_sudo_drops_flags_and_refuses_user_switches(self):
-        eng = engine.Engine(self.cfg, lambda: None, self._ask, self._offer, headless=True)
-        self.cfg.custom = {"update": "sudo -E true && sudo -- echo ok; sudo -u root echo no"}
-        eng.start("check")
-        eng.thread.join()
-        self.assertIn("ok", eng.s.log)
-        self.assertTrue(any("not supported" in l for l in eng.s.log))
-
     def test_after_switch_failure_still_clears_the_pending_build(self):
-        self.cfg.custom = {"build": "mkdir -p result", "switch": "rm flake.lock"}
+        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("rebuild")
         self.run_job("switch")
         self.assertFalse(config.PENDING_FILE.exists())
@@ -452,7 +433,7 @@ class ReviewTwoTests(Base):
 
     def test_plain_nix_progress_lines(self):
         self.cfg.custom = {"build": "echo 'these 3 derivations will be built:'; echo \"building '/nix/store/a.drv'...\"; "
-                                    "echo \"building '/nix/store/b.drv'...\"; mkdir -p result"}
+                                    "echo \"building '/nix/store/b.drv'...\"; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertEqual(self.eng.s.progress, (2, 3))
 
