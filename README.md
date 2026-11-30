@@ -34,15 +34,18 @@ NixOS module (installs the app, plus an optional background timer):
 
 ## How it behaves
 - **Check for Updates** = update command → if flake.lock changed, build → offer switch dialog.
-  **Rebuild** = build only. **Rebuild & Switch** = build → offer switch dialog.
+  **Rebuild** = build only (with the window closed it still opens the switch dialog when done). **Rebuild & Switch** = build → offer switch dialog.
   Switch dialog: *Switch now* / *On next boot* (rewrites `nixos-rebuild switch` to `boot`; if your switch command has no such text it refuses rather than switching) / *Not now*.
-- **"Updated" inputs** = flake.lock differs from `~/.local/state/nixos-updater/flake.lock.switched`,
-  a copy taken after every successful switch (the first run assumes your current lock is what you're running).
-  **Roll Back** restores that copy (you set the command, e.g. `cp ~/.local/state/nixos-updater/flake.lock.switched flake.lock`).
+- **"Updated" inputs** = flake.lock differs from a per-directory copy in `~/.local/state/nixos-updater/snapshots/`,
+  taken after every successful switch (the first run assumes your current lock is what you're running).
+  **Roll Back** restores that copy (you set the command; the snapshot path for your directory is `~/.local/state/nixos-updater/snapshots/<hash>.flake.lock`; it only restores flake.lock, it doesn't touch your system).
 - **sudo**: there is no terminal, so commands run under bash with `sudo` redefined as `sudo -A`.
   The app asks for your password once in a dialog and keeps it in memory only. sudo gets it from a private helper
   (a FIFO in a 0700 temp directory) so it never touches the command's stdin, and only a real `sudo` word counts
-  (`pseudo`, `sudoedit` don't).
+  (`pseudo`, `sudoedit` don't). The helper hands the password out once per `sudo` call, so sudo's own retries get
+  nothing (one wrong password = one authentication attempt). It is checked first with `sudo -v`; a wrong password is
+  recognised by sudo's exit status, not by reading output. `SUDO_ASKPASS` is set only for the sudo call itself.
+  Nothing stops another process *of your own user* from reading your session's memory; this is not a sandbox.
   Wrong password → it asks again next run.
 - **Commands:** there are no built-in commands; you enter one for each step under *Update Pipeline* (an empty step
   fails with a message saying so). Example: `nix flake update`, `sudo nixos-rebuild build --flake .#host`,
@@ -61,7 +64,7 @@ NixOS module (installs the app, plus an optional background timer):
   build don't need root. If your flake.lock is root-owned from earlier `sudo nix flake update` runs, fix it once:
   `sudo chown $USER flake.lock`.
 - A finished build is remembered (`~/.local/state/nixos-updater/pending.json` + `./result`), so opening the window
-  later, or after a notification, shows "Ready to Switch" with the confirm dialog. It is discarded if flake.lock changes.
+  later, or after a notification, shows "Ready to Switch" with the confirm dialog. It is discarded if anything in the flake directory changes.
 - The window and the background run can't work at the same time (a lock file); the background run just skips.
 - **Build After Updating** (on by default): Check for Updates = update, then build if anything changed, then confirm
   the switch. Off: Check stops at "Updates Available"; Rebuild / Rebuild & Switch build on request. Every finished
@@ -78,6 +81,17 @@ NixOS module (installs the app, plus an optional background timer):
 - Needs libadwaita >= 1.5 (AlertDialog, AboutDialog) and GTK >= 4.12.
 
 ## Safety notes
+- **Cancel** is hidden while switching or collecting garbage: killing `switch-to-configuration` half-way can leave
+  the system half-activated. A step that already succeeded is never reported as cancelled.
+- The fingerprint of the flake directory is taken *before* the build and compared after it; a build during which
+  files changed is rejected. It covers files and symlinks (not `.git`, `result*`, editor swap files). It means "the
+  files are unchanged", not "this exact store path": `nixos-rebuild switch` still evaluates and builds again (cheap
+  when nothing changed, because the store already has it).
+- The window and runner start in their own systemd scope (when available), so a switch that restarts this app's
+  unit can't kill them.
+- The background run does nothing until an Update command is set, and a run that finds the window busy doesn't use
+  up its period.
+- Progress: `[n/m built]` (nom) or plain Nix's "these N derivations will be built" + "building '…'" lines.
 - A build is "ready to switch" only while the whole flake directory (not just `flake.lock`) is unchanged since the
   build. Edit anything afterwards and Switch refuses until you rebuild.
 - Config is saved atomically, writing only the settings that process changed, so the window and the background

@@ -21,9 +21,9 @@ stdenv.mkDerivation {
     cp -r data/icons $out/share/icons
     cat > $out/bin/nixos-updater <<WRAP
     #!/bin/sh
-    export PYTHONPATH=$out/share/nixos-updater:\$PYTHONPATH
+    export PYTHONPATH=$out/share/nixos-updater\''${PYTHONPATH:+:\$PYTHONPATH}
     export PATH=${lib.makeBinPath [ libnotify ]}:\$PATH   # notify-send, for background notifications
-    exec ${python}/bin/python3 -m nixos_updater "\$@"
+    exec ${python}/bin/python3 -P -m nixos_updater "\$@"
     WRAP
     chmod +x $out/bin/nixos-updater
     runHook postInstall

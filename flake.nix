@@ -34,6 +34,16 @@
         };
       });
 
+      # `nix flake check` runs the unit tests (GTK-free) in the sandbox.
+      checks = forAll (pkgs: {
+        tests = pkgs.runCommand "nixos-updater-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          cp -r ${./.} src && chmod -R u+w src && cd src
+          export HOME=$TMPDIR
+          python3 -W ignore -m unittest discover tests
+          touch $out
+        '';
+      });
+
       nixosModules.default = import ./nix/module.nix self;
     };
 }

@@ -107,23 +107,6 @@ STEP_ICONS = {  # pipeline row status -> (icon, css class)
 PIPELINE = [("update", "Update"), ("build", "Build"), ("switch", "Switch")]
 
 
-def ago(ts):
-    if not ts:
-        return "never"
-    mins = int((time.time() - ts) / 60)
-    if mins < 1:
-        return "just now"
-    if mins < 60:
-        return f"{mins} min ago"
-    if mins < 60 * 24:
-        return f"{mins // 60} h ago"
-    return f"{mins // 1440} d ago"
-
-
-def duration(seconds):
-    return f"{int(seconds) // 60} m {int(seconds) % 60:02d} s"
-
-
 def icon_button(icon, tooltip, callback):
     b = Gtk.Button(icon_name=icon, tooltip_text=tooltip, valign=Gtk.Align.CENTER, css_classes=["flat"])
     b.connect("clicked", callback)
@@ -421,13 +404,11 @@ class Window(Adw.ApplicationWindow):
             self.cmd_rows[key] = self._command_row(group, key, title)
         return group
 
-    def _command_row(self, group, key, title, extra_suffix=None):
+    def _command_row(self, group, key, title):
         row = Adw.EntryRow(title=title, text=self.cfg.command(key), show_apply_button=True)
         status = Gtk.Image(visible=False)
         reset = icon_button("edit-clear-symbolic", "Clear command", lambda _b: self._reset_command(key))
         reset.set_visible(key in self.cfg.custom)
-        if extra_suffix:
-            row.add_suffix(extra_suffix)
         for w in (status, reset):
             row.add_suffix(w)
         row.connect("apply", lambda r: self._save_command(key, r.get_text().strip()))
@@ -510,7 +491,7 @@ class Window(Adw.ApplicationWindow):
             self.card.remove_css_class(cls)
         self.card.add_css_class(f"tone-{tone}")
 
-        self.cancel_rev.set_reveal_child(running and s.running != "rollback")
+        self.cancel_rev.set_reveal_child(running and s.running not in ("rollback", "switch", "gc"))   # never kill an activation
         self.review_rev.set_reveal_child(phase == "ready")
         show_progress = running and s.running == "build"
         self.progress_rev.set_reveal_child(show_progress)
@@ -535,7 +516,7 @@ class Window(Adw.ApplicationWindow):
     def _pulse(self):
         """Keeps the progress bar moving until the first [n/m built] line arrives."""
         s = self.engine.s
-        if s.running == "build" and not s.progress:
+        if s.running == "build" and not (s.progress and s.progress[1]):
             self.progress.pulse()
             return GLib.SOURCE_CONTINUE
         self._pulse_id = 0
@@ -553,14 +534,16 @@ class Window(Adw.ApplicationWindow):
         gen = f"Generation {s.generation or '?'}"
         if phase == "running":
             return {"update": f"Running {self.cfg.command('update')}",
-                    "build": (f"Built {s.progress[0]} of {s.progress[1]} derivations" if s.progress else "Starting build…"),
+                    "build": (f"Building · {s.progress[0]} of {s.progress[1]} derivations" if s.progress and s.progress[1]
+                              else f"Building · {s.progress[0]} derivations started" if s.progress else "Starting build…"),
                     "switch": f"Activating generation {s.new_generation or ''}",
                     "rollback": "Restoring flake.lock"}.get(s.running, "")
         if phase == "error":
             return s.error
         if phase == "updates":
             n = sum(i.changed for i in s.inputs)
-            return f"{n} input{'' if n == 1 else 's'} updated · {gen} · Linux {s.kernel}{self._updated_at()}"
+            what = f"{n} input{'' if n == 1 else 's'} updated" if n else "Dependencies updated"
+            return f"{what} · {gen} · Linux {s.kernel}{self._updated_at()}"
         if phase == "ready":
             kernel = f" · Linux {s.new_kernel}" if s.new_kernel not in ("?", s.kernel) else ""
             return f"Generation {s.new_generation} is built and waiting{kernel}"
@@ -648,11 +631,13 @@ class Window(Adw.ApplicationWindow):
 
     def _show_switch_dialog(self):
         s = self.engine.s
-        lines = [f"Generation {s.generation} → {s.new_generation}", f"Kernel {s.kernel} → {s.new_kernel}"]
+        lines = [f"Generation {s.generation} → {s.new_generation}"]
+        if s.new_kernel != "?":
+            lines.append(f"Kernel {s.kernel} → {s.new_kernel}")
         if s.packages:
             c, a, r = s.packages
             lines.append(f"Packages: {c} changed · {a} added · {r} removed")
-        if s.new_kernel != s.kernel:
+        if s.new_kernel not in ("?", s.kernel):
             lines.append("\nThe kernel changed: reboot after switching to run it.")
         dialog = Adw.AlertDialog.new(f"Switch to generation {s.new_generation}?", "\n".join(lines))
         dialog.add_response("later", "Not now")

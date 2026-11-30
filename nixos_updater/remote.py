@@ -3,12 +3,12 @@ detached runner process (runner.py); this class only starts it, cancels it, and 
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 
 from . import runstate
 from .config import STATE_DIR
+from .background import detached_popen
 from .engine import Engine, needs_sudo
 
 STALE_AFTER = 30   # seconds without a heartbeat from a runner that claims to be running
@@ -22,6 +22,7 @@ class Remote(Engine):
         self._ask, self._on_offer = ask_password, on_offer
         self._job_id, self._log_offset = None, 0
         self._seen_running, self._offered = set(), set()
+        self._pend_at, self._pend_ok = 0.0, False   # the "build still valid?" answer, re-checked every few seconds
         self.poll()
 
     # -- starting / cancelling ----------------------------------------------
@@ -57,10 +58,9 @@ class Remote(Engine):
                         "progress": None, "updated": time.time()})
         try:
             STATE_DIR.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "nixos_updater", "--run", job, "--job-id", job_id],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=open(STATE_DIR / "runner.err", "ab"),
-                start_new_session=True)   # its own session: it survives this window closing
+            proc = detached_popen(   # its own session and scope: it survives this window closing
+                ["-m", "nixos_updater", "--run", job, "--job-id", job_id],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=open(STATE_DIR / "runner.err", "ab"))
             proc.stdin.write(((self._password or "") + "\n").encode())
             proc.stdin.close()
             threading.Thread(target=proc.wait, daemon=True).start()   # reap it when it ends
@@ -108,7 +108,7 @@ class Remote(Engine):
         if job_id != self._job_id:   # a different job: start its log from the top
             self._job_id, self._log_offset, s.log = job_id, 0, []
         s.running, s.steps, s.error = data.get("running"), data.get("steps") or {}, data.get("error")
-        s.built = bool(data.get("built")) and self._pending() is not None   # not an old build
+        s.built = bool(data.get("built")) and self._build_still_valid()   # not an old build
         s.progress = tuple(data["progress"]) if data.get("progress") else None
         s.new_generation, s.new_kernel = data.get("new_generation"), data.get("new_kernel") or "?"
         s.packages = tuple(data["packages"]) if data.get("packages") else None
@@ -123,6 +123,12 @@ class Remote(Engine):
             self._offered.add(job_id)
             if s.phase() == "ready":
                 self._on_offer()
+
+    def _build_still_valid(self):
+        """Hashing the flake directory isn't free, so not on every 250 ms poll."""
+        if time.time() - self._pend_at > 5:
+            self._pend_ok, self._pend_at = self._pending() is not None, time.time()
+        return self._pend_ok
 
     def _read_log(self):
         try:

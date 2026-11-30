@@ -13,9 +13,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import tempfile
 import threading
@@ -32,7 +32,12 @@ SYSTEM_PROFILE = Path("/nix/var/nix/profiles/system")
 # Commands run through bash with `sudo` replaced by a function that uses `sudo -A`: sudo calls the helper
 # named in SUDO_ASKPASS (see Engine._askpass_start) when it needs the password. The command's own stdin is
 # /dev/null, so the password never reaches anything but sudo.
-SUDO_SHIM = 'sudo() { command sudo -A "$@"; }\n'
+def sudo_shim(ticket, askpass):
+    """`sudo` as a bash function. Each call arms a one-shot ticket (the helper hands out the password once per
+    ticket, so sudo's own retries get nothing), and SUDO_ASKPASS is set for that one sudo only, not exported."""
+    return f'sudo() {{ : > {shlex.quote(ticket)}; SUDO_ASKPASS={shlex.quote(askpass)} command sudo -A "$@"; }}\n'
+
+
 SUDO_WORD = re.compile(r"(?<![\w./-])sudo(?![\w-])")   # not pseudo, sudoedit, ./sudo-foo
 
 
@@ -40,9 +45,16 @@ def needs_sudo(cmd):
     return bool(SUDO_WORD.search(cmd))
 # Unattended runs have nobody to ask for a password, so `sudo` just runs the command as the current user.
 # (Update and build don't need root; only the switch does, and that always happens in the window.)
-HEADLESS_SHIM = 'sudo() { "$@"; }\n'
+# Options are dropped; ones that change who runs the command are refused rather than silently ignored.
+HEADLESS_SHIM = (
+    'sudo() { while [ $# -gt 0 ]; do case "$1" in '
+    '-u|-g|-h|-p|-C|-D|-R|-T|-U|-r|-t) echo "sudo $1 is not supported in unattended runs" >&2; return 1;; '
+    '--) shift; break;; -*) shift;; *) break;; esac; done; "$@"; }\n')
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 BUILD_PROGRESS = re.compile(r"\[(\d+)/(\d+) built")
+WILL_BUILD = re.compile(r"(?:these (\d+) derivations|this derivation) will be built")   # plain Nix output
+BUILDING = re.compile(r"^building '")
+UNCANCELLABLE = ("switch", "gc")   # killing these half-way can leave the system half-activated
 
 STEP_LABELS = {
     "update": "Updating flake inputs", "build": "Building", "switch": "Switching",
@@ -71,6 +83,20 @@ def read_lock(path):
     for name, key in nodes.get(data.get("root", "root"), {}).get("inputs", {}).items():
         if isinstance(key, str):  # lists are `follows` references
             locked = nodes.get(key, {}).get("locked", {})
+            out[name] = locked.get("rev") or locked.get("narHash") or "?"
+    return out
+
+
+def read_lock_all(path):
+    """flake.lock -> {node name: locked rev}, including inputs of inputs."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for name, node in data.get("nodes", {}).items():
+        locked = node.get("locked") if isinstance(node, dict) else None
+        if locked:
             out[name] = locked.get("rev") or locked.get("narHash") or "?"
     return out
 
@@ -132,6 +158,7 @@ class State:
     error: str | None = None
     built: bool = False                   # a build is waiting to be switched to
     inputs: list = field(default_factory=list)
+    deps_changed: bool = False            # something changed in flake.lock, maybe only an input of an input
     rollback_available: bool = False
     generation: int | None = None
     kernel: str = "?"
@@ -150,7 +177,7 @@ class State:
             return "error"
         if self.built:
             return "ready"
-        if any(i.changed for i in self.inputs):
+        if any(i.changed for i in self.inputs) or self.deps_changed:
             return "updates"
         if self.restart:
             return "restart"
@@ -172,6 +199,8 @@ class Engine:
         self.password_rejected = False   # sudo said the password was wrong (the window forgets its copy)
         self._built_lock = None      # hash of the flake.lock the waiting build was made from
         self._password = None
+        self._validated = False      # the password has been accepted by sudo (see _check_password)
+        self._started = self._expected = 0   # plain-Nix build progress: derivations started / announced
         self._askpass = None         # (dir, script, stop event, feeder thread) while a command runs
         self._proc = None
         self._cancel = False
@@ -188,6 +217,7 @@ class Engine:
             shutil.copy(lock, snap)
         old, new = read_lock(snap), read_lock(lock)
         s.inputs = [FlakeInput(n, old.get(n, ""), new[n]) for n in sorted(new)]
+        s.deps_changed = read_lock_all(snap) != read_lock_all(lock) and bool(read_lock_all(lock))
         try:
             s.rollback_available = lock.read_bytes() != snap.read_bytes()
         except OSError:   # no lock or no snapshot
@@ -206,6 +236,10 @@ class Engine:
         self.thread.start()
 
     def cancel(self):
+        if self.s.running in UNCANCELLABLE:
+            self.s.log.append("Can't cancel while the system is being activated.")
+            self.notify()
+            return
         self._cancel = True
         self.s.log.append("Cancelling…")
         self.notify()
@@ -225,6 +259,7 @@ class Engine:
             ask = self._askpass
             if ask:
                 try:
+                    Path(ask[5]).touch()   # arm the one-shot ticket for this sudo
                     subprocess.run(["sudo", "-A", "pkill", f"-{sig}", "-s", str(sid)],
                                    env={**os.environ, "SUDO_ASKPASS": ask[1]}, stdin=subprocess.DEVNULL,
                                    capture_output=True, timeout=15)
@@ -242,6 +277,7 @@ class Engine:
         self._cancel = False
         self.busy = False
         self.password_rejected = False
+        self._started = self._expected = 0
         offer = False
         t0 = time.time()
         run_lock = self._acquire_run_lock()
@@ -252,6 +288,8 @@ class Engine:
             self.notify()
             return
         try:
+            if not Path(self.cfg.directory).is_dir():
+                raise StepFailed(f"The directory {self.cfg.directory} doesn't exist. Set it under Update Pipeline.")
             if job == "rollback":
                 self._step("rollback")
                 self._clear_pending()
@@ -261,7 +299,7 @@ class Engine:
                     raise StepFailed("The configuration changed since it was built (or no build is waiting). "
                                      "Rebuild first, so what you switch to is what you reviewed.")
                 self._step("switch", boot=(job == "switch_boot"))
-                s.log.append("Switch complete.")
+                s.log.append("Staged for the next boot." if job == "switch_boot" else "Switch complete.")
                 self._after_switch()
             else:
                 if job == "check":
@@ -271,26 +309,39 @@ class Engine:
                     self.refresh()
                     if not self._built_for_current_lock():
                         s.built = False          # the lock moved on: an older build is stale
-                changed = any(i.changed for i in s.inputs)
+                changed = any(i.changed for i in s.inputs) or s.deps_changed
                 if job == "check" and self._built_for_current_lock():
                     offer = True                 # nothing new, but a finished build is still waiting
                 elif job != "check" or (changed and self.cfg.auto_build):
+                    fingerprint = self._source_hash()   # what the build starts from
                     self._step("build")
+                    if self._source_hash() != fingerprint:
+                        raise StepFailed("Files in the flake directory changed during the build, so it can't be "
+                                         "trusted for switching. Run it again.")
                     s.built = True
                     s.log.append("Build finished. Nothing has been activated yet.")
                     s.build_seconds = time.time() - t0
                     self._summarize_build()
-                    self._save_pending()
+                    self._save_pending(fingerprint)
                     offer = job in ("check", "rebuild_switch")
         except Cancelled:
             s.log.append("Cancelled.")
         except StepFailed as e:
             s.error = str(e)
             s.log.append(f"Error: {e}")
+        except Exception as e:   # a bug or an odd system state must show up as an error, never as a silent "up to date"
+            s.error = f"Unexpected error: {type(e).__name__}: {e}"
+            s.log.append(f"Error: {s.error}")
+            for key, state in list(s.steps.items()):
+                if state == "running":
+                    s.steps[key] = "failed"
         finally:
             run_lock.close()   # before clearing `running`, so a run started right after never finds it still held
             s.running = None
-            self.refresh()
+            try:
+                self.refresh()
+            except Exception:
+                pass
             self.notify()
         if offer:
             self.offer_switch()
@@ -306,36 +357,36 @@ class Engine:
             return None
 
     # -- a finished build waiting for its switch (survives closing the window) --
-    def _lock_hash(self):
+    def _source_hash(self):
         """Fingerprint of the whole flake directory (not just flake.lock): a build is only 'the one you
         reviewed' while none of the configuration files changed. Skips .git and the ./result links."""
         h = hashlib.sha256()
         root = Path(self.cfg.directory)
         for dirpath, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in (".git", ".direnv"))
+            dirs[:] = sorted(d for d in dirs if d not in (".git", ".direnv", "__pycache__"))
             for name in sorted(files):
-                if name == "result" or name.startswith("result-"):
-                    continue
+                if name == "result" or name.startswith("result-") or name.endswith(("~", ".swp", ".swo", ".tmp")) \
+                        or name.startswith(".#") or (name.startswith("#") and name.endswith("#")):
+                    continue   # build output links, editor swap/backup files
                 path = Path(dirpath) / name
                 try:
-                    st = path.lstat()
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
                     h.update(str(path.relative_to(root)).encode() + b"\0")
-                    if st.st_size <= 1 << 20:
-                        h.update(path.read_bytes())
-                    else:   # big file: size and mtime will do
-                        h.update(f"{st.st_size}:{st.st_mtime_ns}".encode())
+                    if path.is_symlink():
+                        h.update(b"link:" + os.readlink(path).encode())
+                    elif path.is_file():
+                        with open(path, "rb") as f:
+                            for chunk in iter(lambda: f.read(1 << 20), b""):
+                                h.update(chunk)
                 except OSError:
                     continue
         return h.hexdigest()
 
     def _built_for_current_lock(self):
-        return self.s.built and self._built_lock == self._lock_hash()
+        return self.s.built and self._built_lock == self._source_hash()
 
-    def _save_pending(self):
+    def _save_pending(self, fingerprint):
         s = self.s
-        self._built_lock = self._lock_hash()
+        self._built_lock = fingerprint
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         tmp = PENDING_FILE.with_name("pending.json.tmp")
         tmp.write_text(json.dumps({
@@ -355,7 +406,7 @@ class Engine:
             d = json.loads(PENDING_FILE.read_text())
         except (OSError, ValueError):
             return None
-        if (d.get("directory") != os.path.realpath(self.cfg.directory) or d.get("lock") != self._lock_hash()
+        if (d.get("directory") != os.path.realpath(self.cfg.directory) or d.get("lock") != self._source_hash()
                 or not (Path(self.cfg.directory) / "result").exists()):
             return None
         return d
@@ -373,10 +424,13 @@ class Engine:
 
     def _after_switch(self):
         s = self.s
-        snap = snapshot_path(self.cfg.directory)
-        snap.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(Path(self.cfg.directory) / "flake.lock", snap)
-        self._clear_pending()
+        self._clear_pending()   # first: whatever goes wrong next, this build must not be switchable twice
+        try:
+            snap = snapshot_path(self.cfg.directory)
+            snap.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(Path(self.cfg.directory) / "flake.lock", snap)
+        except OSError as e:
+            s.log.append(f"Could not record the new baseline ({e}).")
         if self.cfg.gc_due():
             try:
                 self._step("gc")
@@ -415,7 +469,10 @@ class Engine:
         except Cancelled:   # password dialog dismissed
             s.steps[key] = "idle"
             raise
-        if self._cancel:
+        except (StepFailed, OSError) as e:
+            s.steps[key] = "failed"
+            raise e if isinstance(e, StepFailed) else StepFailed(f"Could not run the {key} command: {e}")
+        if rc != 0 and self._cancel:   # a step that finished successfully stays finished even if Cancel arrived late
             s.steps[key] = "idle"
             raise Cancelled
         if rc != 0:
@@ -424,13 +481,15 @@ class Engine:
         s.steps[key] = "done"
 
     def _askpass_start(self):
-        """Hand the password to `sudo -A` through a private FIFO. A helper script `cat`s the FIFO; a thread
-        writes the password to whoever opens it. Nothing is written to the command's stdin or to disk."""
+        """Hand the password to `sudo -A` through a private FIFO (see sudo_shim). The helper script gives it out
+        only against a one-shot ticket that the shim creates right before each sudo call; a thread writes it to
+        whoever opens the FIFO. Nothing goes to the command's stdin, its environment or the disk."""
         d = tempfile.mkdtemp(prefix="nixos-updater-")   # mode 0700
-        fifo, script = os.path.join(d, "pw"), os.path.join(d, "askpass")
+        fifo, script, ticket = (os.path.join(d, n) for n in ("pw", "askpass", "ticket"))
         os.mkfifo(fifo, 0o600)
+        q = shlex.quote
         with open(script, "w") as f:
-            f.write(f"#!/bin/sh\nexec head -n1 '{fifo}'\n")
+            f.write(f"#!/bin/sh\nmv {q(ticket)} {q(ticket + '.used')} 2>/dev/null || exit 1\nexec head -n1 {q(fifo)}\n")
         os.chmod(script, 0o700)
         stop = threading.Event()
         password = self._password
@@ -445,13 +504,13 @@ class Engine:
                     pass
         t = threading.Thread(target=feed, daemon=True)
         t.start()
-        self._askpass = (d, script, stop, t, fifo)
+        self._askpass = (d, script, stop, t, fifo, ticket)
 
     def _askpass_stop(self):
         ask, self._askpass = self._askpass, None
         if not ask:
             return
-        d, _, stop, t, fifo = ask
+        d, _, stop, t, fifo, _ticket = ask
         stop.set()
         try:   # wake the feeder if it is waiting for a reader
             os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
@@ -460,33 +519,60 @@ class Engine:
         t.join(2)
         shutil.rmtree(d, ignore_errors=True)
 
+    def _check_password(self):
+        """One `sudo -v` with the password, so a wrong one is caught by sudo's own exit status (not by
+        reading output) and costs exactly one authentication attempt."""
+        _d, script, _stop, _t, _fifo, ticket = self._askpass
+        Path(ticket).touch()
+        try:
+            r = subprocess.run(["sudo", "-A", "-v"], env={**os.environ, "SUDO_ASKPASS": script},
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return r.returncode == 0
+
     def _run(self, cmd):
         s = self.s
         wants_sudo = needs_sudo(cmd) and not self.headless
         if wants_sudo and self._password is None:
-            self._password = self._ask_password()
+            self._password, self._validated = self._ask_password(), False
             if self._password is None or self._cancel:
                 raise Cancelled
-        env = dict(os.environ)
-        if wants_sudo:
-            self._askpass_start()
-            env["SUDO_ASKPASS"] = self._askpass[1]
+        self._started = self._expected = 0
         try:
+            if wants_sudo:
+                self._askpass_start()
+                if not self._validated:
+                    if not self._check_password():
+                        self._password = None   # ask again next time
+                        self.password_rejected = True
+                        raise StepFailed("sudo did not accept the password.")
+                    self._validated = True
+                shim = sudo_shim(self._askpass[5], self._askpass[1])
+            else:
+                shim = HEADLESS_SHIM if self.headless else "sudo() { echo 'sudo needs a password here' >&2; return 1; }\n"
             proc = self._proc = subprocess.Popen(
-                ["bash", "-c", (HEADLESS_SHIM if self.headless else SUDO_SHIM) + cmd], cwd=self.cfg.directory,
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
+                ["bash", "-c", shim + cmd], cwd=self.cfg.directory,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, errors="replace", start_new_session=True)  # own process group, so Cancel can kill it all
             for line in proc.stdout:
                 line = ANSI.sub("", line).rstrip()
                 if not line:
                     continue
-                if "incorrect password" in line or "Sorry, try again" in line:
-                    self._password = None   # ask again next time
-                    self.password_rejected = True
-                if m := BUILD_PROGRESS.search(line):
-                    s.progress = (int(m.group(1)), int(m.group(2)))
+                self._track_progress(line)
                 s.log.append(line)
                 self.notify()
             return proc.wait()
         finally:
             self._askpass_stop()
+
+    def _track_progress(self, line):
+        s = self.s
+        if m := BUILD_PROGRESS.search(line):          # nom / nix-output-monitor style
+            s.progress = (int(m.group(1)), int(m.group(2)))
+        elif m := WILL_BUILD.search(line):            # plain nix announces how many it will build
+            self._expected = int(m.group(1) or 1)
+            s.progress = (0, self._expected)
+        elif BUILDING.match(line):                    # ...and prints one line as each build starts
+            self._started += 1
+            s.progress = (min(self._started, self._expected) if self._expected else self._started, self._expected)

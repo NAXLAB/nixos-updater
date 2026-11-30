@@ -4,6 +4,7 @@ Updates the flake (and builds, if auto-build is on), then sends a desktop notifi
 the app with --prompt, which lands on the confirm-build or confirm-switch dialog. Nothing is ever switched
 without that confirmation, and `sudo` is skipped here (see engine.HEADLESS_SHIM).
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -37,33 +38,55 @@ def notify(title, body, clickable=True):
     return r.stdout.strip() == "default"
 
 
+_scope_ok = None
+
+
+def detached_popen(argv, **kw):
+    """Start a process that must outlive us, even if our systemd unit is restarted. `switch-to-configuration`
+    restarts changed units, which would kill anything still in this service's cgroup (a window, a runner in the
+    middle of a switch). Where systemd is available it starts in its own transient scope instead.
+    -P: never import code from the current directory (the flake directory, for the runner)."""
+    global _scope_ok
+    if _scope_ok is None:
+        try:
+            _scope_ok = bool(os.environ.get("XDG_RUNTIME_DIR")) and shutil.which("systemd-run") is not None and \
+                subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "true"],
+                               capture_output=True, timeout=15).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _scope_ok = False
+    cmd = [sys.executable, "-P", *argv]
+    if _scope_ok:
+        cmd = ["systemd-run", "--user", "--scope", "--quiet", *cmd]
+    return subprocess.Popen(cmd, start_new_session=True, **kw)
+
+
 def open_ui():
     """Open the window on the pending confirm dialog, and carry on (the window outlives us)."""
-    subprocess.Popen([sys.executable, "-m", "nixos_updater", "--prompt"], start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    detached_popen(["-m", "nixos_updater", "--prompt"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def launch_ui():
-    # Blocks until the window is closed: as a systemd service, our process group dies when we exit.
-    subprocess.run([sys.executable, "-m", "nixos_updater", "--prompt"])
+launch_ui = open_ui   # the service ends right away; the window lives in its own scope
 
 
 def run(cfg, launch=launch_ui):
-    cfg.last_check = time.time()   # also on failure, so a broken setup notifies once per period, not hourly
-    cfg.save()
+    if not cfg.command("update").strip():   # nothing configured yet: stay quiet instead of failing every period
+        return 0
     eng = Engine(cfg, on_change=lambda: None, ask_password=lambda: None, offer_switch=lambda: None, headless=True)
     eng.start("check")
     eng.thread.join()
     s = eng.s
-    if eng.busy:                    # the window is already doing something
+    if eng.busy:                    # the window is already doing something: try again at the next tick
         return 0
+    cfg.last_check = time.time()    # also on failure, so a broken setup notifies once per period, not hourly
+    cfg.save()
     changed = sum(i.changed for i in s.inputs)
     if s.error:
         title, body = "Update failed", s.error
     elif s.built:
         title, body = "Ready to switch", f"Generation {s.new_generation} is built. Click to review and switch."
-    elif changed:
-        title, body = "Flake updated", f"{changed} flake input{'s' if changed != 1 else ''} updated. Click to rebuild & switch."
+    elif s.phase() == "updates":
+        what = f"{changed} flake input{'s' if changed != 1 else ''}" if changed else "Dependencies"
+        title, body = "Flake updated", f"{what} updated. Click to rebuild & switch."
     else:
         return 0                    # up to date: stay quiet
     if notify(title, body):

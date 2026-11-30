@@ -28,14 +28,18 @@ class Base(unittest.TestCase):
         # fake sudo (called as `sudo -A cmd`): asks the SUDO_ASKPASS helper for the password, then runs the command
         bin_dir = Path(tempfile.mkdtemp())
         fake = bin_dir / "sudo"
-        fake.write_text('#!/bin/sh\nshift\npw=$("$SUDO_ASKPASS")\n[ "$pw" = secret ] || { echo "Sorry, try again." >&2; exit 1; }\nexec "$@"\n')
+        fake.write_text('#!/bin/sh\nshift\npw=$("$SUDO_ASKPASS")\n[ "$pw" = secret ] || { echo "Sorry, try again." >&2; exit 1; }\n[ "$1" = -v ] && exit 0\nexec "$@"\n')
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         # fake notify-send: records its arguments, then behaves as if the notification was clicked
         self.notify_rec = bin_dir / "notify.txt"
         notify = bin_dir / "notify-send"
         notify.write_text(f'#!/bin/sh\necho "$@" > {self.notify_rec}\necho default\n')
         notify.chmod(notify.stat().st_mode | stat.S_IEXEC)
-        os.environ["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = f"{bin_dir}:{old_path}"
+        self.addCleanup(os.environ.__setitem__, "PATH", old_path)
+        self.addCleanup(shutil.rmtree, bin_dir, True)
+        self.addCleanup(shutil.rmtree, self.dir, True)
         self.cfg = config.Config(directory=str(self.dir))
         self.asked = 0
         self.offered = 0
@@ -54,6 +58,13 @@ class Base(unittest.TestCase):
 
     def new_lock(self, nixpkgs="ccc"):
         (self.dir / "new.lock").write_text(lock({"nixpkgs": nixpkgs, "home": "bbb"}))
+
+    def wait_for_step(self, key):
+        for _ in range(100):
+            if self.eng.s.steps.get(key) == "running":
+                return
+            time.sleep(0.05)
+        self.fail(f"{key} never started")
 
     def run_job(self, job):
         self.eng.start(job)
@@ -127,7 +138,7 @@ class Tests(Base):
     def test_cancel_running(self):
         self.cfg.custom = {"build": "sleep 30"}
         self.eng.start("rebuild")
-        time.sleep(0.5)
+        self.wait_for_step("build")
         self.eng.cancel()
         for _ in range(60):
             if not self.eng.s.running:
@@ -140,7 +151,8 @@ class Tests(Base):
         # the sudo'd command must also die (via `sudo pkill -s`), not just our bash
         self.cfg.custom = {"build": "sudo sleep 30"}
         self.eng.start("rebuild")
-        time.sleep(0.7)
+        self.wait_for_step("build")
+        time.sleep(0.3)   # let sudo hand over to the command
         self.eng.cancel()
         for _ in range(100):
             if not self.eng.s.running:
@@ -341,3 +353,111 @@ def shq(s):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewTwoTests(Base):
+    def test_cancel_is_ignored_while_switching(self):
+        self.cfg.custom = {"build": "mkdir -p result", "switch": "sleep 1; touch switched"}
+        self.run_job("rebuild")
+        self.eng.start("switch")
+        self.wait_for_step("switch")
+        self.eng.cancel()
+        for _ in range(100):
+            if not self.eng.s.running:
+                break
+            time.sleep(0.05)
+        self.assertIsNone(self.eng.s.error)
+        self.assertTrue((self.dir / "switched").exists())
+        self.assertNotIn("Cancelled.", self.eng.s.log)
+
+    def test_missing_directory_is_an_error_not_silence(self):
+        self.cfg.directory = str(self.dir / "nope")
+        self.cfg.custom = {"update": "true"}
+        self.run_job("check")
+        self.assertIn("doesn't exist", self.eng.s.error)
+        self.assertEqual(self.eng.s.phase(), "error")
+
+    def test_unexpected_exception_becomes_an_error(self):
+        self.cfg.custom = {"update": "true"}
+        self.eng._step = lambda *a, **k: 1 / 0
+        self.run_job("check")
+        self.assertIn("Unexpected error", self.eng.s.error)
+        self.assertIsNone(self.eng.s.running)
+
+    def test_files_changed_during_build_are_rejected(self):
+        self.cfg.custom = {"build": "echo x > added.nix; mkdir -p result", "switch": "true"}
+        self.run_job("rebuild")
+        self.assertIn("changed during the build", self.eng.s.error)
+        self.assertFalse(self.eng.s.built)
+
+    def test_wrong_password_costs_one_attempt_and_is_not_read_from_output(self):
+        self.pw = "wrong"
+        self.cfg.custom = {"build": "echo 'Sorry, try again.'; mkdir -p result"}
+        self.run_job("rebuild")   # no sudo here: that text in a build log is just text
+        self.assertIsNone(self.eng.s.error)
+        self.assertFalse(self.eng.password_rejected)
+        self.cfg.custom = {"build": "sudo true"}
+        self.run_job("rebuild")
+        self.assertTrue(self.eng.password_rejected)
+        self.assertIn("did not accept", self.eng.s.error)
+
+    def test_sudo_retries_get_no_password(self):
+        # a second askpass call for the same sudo (a retry) must come back empty
+        self.eng._password = "secret"
+        self.eng._askpass_start()
+        _d, script, _s, _t, _f, ticket = self.eng._askpass
+        try:
+            Path(ticket).touch()
+            first = engine.subprocess.run([script], capture_output=True, text=True, timeout=5)
+            second = engine.subprocess.run([script], capture_output=True, text=True, timeout=5)
+        finally:
+            self.eng._askpass_stop()
+        self.assertEqual(first.stdout.strip(), "secret")
+        self.assertEqual((second.returncode, second.stdout), (1, ""))
+
+    def test_askpass_is_not_in_the_commands_environment(self):
+        self.cfg.custom = {"build": "echo ASK=${SUDO_ASKPASS:-none}; mkdir -p result"}
+        self.run_job("rebuild")
+        self.assertIn("ASK=none", self.eng.s.log)
+
+    def test_headless_sudo_drops_flags_and_refuses_user_switches(self):
+        eng = engine.Engine(self.cfg, lambda: None, self._ask, self._offer, headless=True)
+        self.cfg.custom = {"update": "sudo -E true && sudo -- echo ok; sudo -u root echo no"}
+        eng.start("check")
+        eng.thread.join()
+        self.assertIn("ok", eng.s.log)
+        self.assertTrue(any("not supported" in l for l in eng.s.log))
+
+    def test_after_switch_failure_still_clears_the_pending_build(self):
+        self.cfg.custom = {"build": "mkdir -p result", "switch": "rm flake.lock"}
+        self.run_job("rebuild")
+        self.run_job("switch")
+        self.assertFalse(config.PENDING_FILE.exists())
+
+    def test_config_values_of_the_wrong_type_fall_back(self):
+        config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.CONFIG_FILE.write_text(json.dumps({"gc_frequency": "hourly", "gc_days": "x", "auto_build": "yes",
+                                                  "custom": {"update": 5}, "directory": 3}))
+        c = config.Config.load()
+        self.assertEqual((c.gc_frequency, c.gc_days, c.auto_build, c.custom), ("weekly", 30, True, {}))
+        self.assertIsInstance(c.directory, str)
+        self.assertFalse(c.gc_due())
+
+    def test_dependency_only_change_is_an_update(self):
+        data = json.loads((self.dir / "flake.lock").read_text())
+        data["nodes"]["deep"] = {"locked": {"rev": "1"}}
+        (self.dir / "flake.lock").write_text(json.dumps(data))
+        self.eng.refresh()   # snapshot was taken earlier without "deep"
+        self.assertEqual(self.eng.s.phase(), "updates")
+
+    def test_plain_nix_progress_lines(self):
+        self.cfg.custom = {"build": "echo 'these 3 derivations will be built:'; echo \"building '/nix/store/a.drv'...\"; "
+                                    "echo \"building '/nix/store/b.drv'...\"; mkdir -p result"}
+        self.run_job("rebuild")
+        self.assertEqual(self.eng.s.progress, (2, 3))
+
+    def test_background_without_update_command_does_nothing(self):
+        self.cfg.last_check = 0
+        background.run(self.cfg, launch=lambda: self.fail("should not launch"))
+        self.assertEqual(self.cfg.last_check, 0)
+        self.assertFalse(self.notify_rec.exists())

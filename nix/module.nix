@@ -24,7 +24,7 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      default = pkgs.callPackage ./package.nix { };   # built with the system's own nixpkgs: no second GTK closure
       description = "The nixos-updater package to install.";
     };
 

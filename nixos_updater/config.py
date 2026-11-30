@@ -99,6 +99,23 @@ class Config:
                 setattr(cfg, key, value)
         cfg.managed_keys = frozenset(k for k in managed if k in known)
         cfg._loaded = {k: v for k, v in loaded.items() if k not in cfg.managed_keys}
+        defaults = cls()
+        for f in fields(cls):   # a hand-edited file or module value of the wrong type falls back to the default
+            value, default = getattr(cfg, f.name), getattr(defaults, f.name)
+            if isinstance(default, bool):
+                ok = isinstance(value, bool)
+            elif isinstance(default, (int, float)):
+                ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+            elif isinstance(default, str):
+                ok = isinstance(value, str)
+            else:
+                ok = isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
+            if not ok:
+                setattr(cfg, f.name, default)
+        if cfg.gc_frequency not in GC_FREQUENCIES:
+            cfg.gc_frequency = "weekly"
+        if cfg.gc_days not in GC_DAYS:
+            cfg.gc_days = 30
         if cfg.check_frequency not in CHECK_FREQUENCIES:   # e.g. "manual" from an older version
             cfg.check_frequency = "weekly"
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.check_time)):

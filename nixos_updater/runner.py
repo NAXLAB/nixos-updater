@@ -56,6 +56,8 @@ def aftermath(eng, job):
     if s.error:
         if notify("Update failed" if job in ("check", "rebuild", "rebuild_switch") else "Failed", s.error):
             open_ui()
+    elif job == "switch_boot":
+        notify("Staged for next boot", f"Generation {s.generation} will be activated when you restart.", clickable=False)
     elif job.startswith("switch"):
         body = f"Generation {s.generation} is active."
         if s.restart:
@@ -78,5 +80,6 @@ def main(cfg, job, job_id, stdin=None):
         time.sleep(0.25)
     eng.thread.join()
     writer.flush(finished=True)
+    writer.log.close()
     aftermath(eng, job)
     return 0

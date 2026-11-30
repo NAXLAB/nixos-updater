@@ -92,6 +92,7 @@ class RunnerTests(RunnerBase):
         r.poll()
         self.assertTrue(r.s.built)
         (self.dir / "extra.nix").write_text("edited")
+        r._pend_at = 0   # the window re-checks every few seconds
         r.poll()
         self.assertFalse(r.s.built)
 
