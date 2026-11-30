@@ -115,7 +115,8 @@ class Remote(Engine):
         s.build_seconds = data.get("build_seconds") or 0
         if data.get("password_rejected"):
             self._password = None   # ask again next time
-        self._read_log()
+        if data.get("pid") != os.getpid():   # our own placeholder: the log on disk is still the previous job's
+            self._read_log()
         if not data.get("finished"):
             self._seen_running.add(job_id)
         elif data.get("offer") and job_id in self._seen_running and job_id not in self._offered:
@@ -132,6 +133,8 @@ class Remote(Engine):
 
     def _read_log(self):
         try:
+            if os.path.getsize(runstate.RUN_LOG) < self._log_offset:   # the runner restarted the file
+                self._log_offset, self.s.log = 0, []
             with open(runstate.RUN_LOG, "rb") as f:
                 f.seek(self._log_offset)
                 chunk = f.read()

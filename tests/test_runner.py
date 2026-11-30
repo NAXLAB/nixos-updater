@@ -119,6 +119,20 @@ class RemoteTests(RunnerBase):
         self.assertTrue(wait_for(lambda: (r.poll() or True) and self.finished()), "runner did not finish")
         r.poll()
 
+    def test_new_jobs_output_shows_even_when_the_previous_log_was_longer(self):
+        self.open_window()
+        self.cfg.custom = {"update": "seq 1 300"}
+        r = self.remote()
+        r.start("check")
+        self.finish(r)
+        self.assertEqual(len(r.s.log), 301)   # the window has now read a long log
+        self.cfg.custom = {"update": "echo fresh output"}
+        self.cfg.save()
+        r.start("check")
+        self.finish(r)
+        self.assertIn("fresh output", r.s.log)
+        self.assertNotIn("300", r.s.log)
+
     def test_job_runs_in_a_detached_process_and_the_window_sees_it(self):
         self.open_window()   # a window is open: it should show the confirm dialog itself
         self.new_lock()
