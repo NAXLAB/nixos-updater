@@ -2,7 +2,7 @@
 
 The window watches a runner process through remote.Remote (a subclass of Engine that reads the runner's
 published state); the runner (runner.py) owns the real Engine and calls engine.start("check") and so on. Jobs run
-on a worker thread. The engine itself never handles a password: switching and garbage collection go through the
+on a worker thread. The engine itself never handles a password: activating the system goes through the
 polkit helper.
 
 Jobs:  check            update -> (build if anything changed) -> offer switch
@@ -31,14 +31,14 @@ BOOTED = Path("/run/booted-system")
 SYSTEM_PROFILE = Path("/nix/var/nix/profiles/system")
 
 # The update, build and rollback commands run as you, through bash, and need no root. Anything that does
-# (activating the system, garbage collection) goes through the polkit helper instead (see _privileged).
+# (activating the system) goes through the polkit helper instead (see _privileged).
 # The `sudo` function below only turns a confusing "no terminal" failure into a clear message; it is not a
 # security boundary (these commands run as you anyway).
 JOBS = ("check", "rebuild", "rebuild_switch", "switch", "switch_boot", "rollback")
 LOG_LIMIT = 5000            # lines kept in memory (and shown); older ones stay in run.log
 EXIT_UNITS_FAILED = 4       # switch-to-configuration: activated, but some units failed
 # pipefail: `build |& nom` must fail when the build does, not report nom's exit status.
-USER_PRELUDE = 'set -o pipefail\nsudo() { echo "sudo is not available here: switching and garbage collection use polkit." >&2; return 1; }\n'
+USER_PRELUDE = 'set -o pipefail\nsudo() { echo "sudo is not available here: switching uses polkit." >&2; return 1; }\n'
 HELPER_ENV = "NIXOS_UPDATER_HELPER"   # set by the package's wrapper: the installed helper, named in the polkit policy
 PKEXEC_DISMISSED, PKEXEC_DENIED = 126, 127
 
@@ -51,11 +51,11 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 BUILD_PROGRESS = re.compile(r"\[(\d+)/(\d+) built")
 WILL_BUILD = re.compile(r"(?:these (\d+) derivations|this derivation) will be built")   # plain Nix output
 BUILDING = re.compile(r"^building '")
-UNCANCELLABLE = ("switch", "gc")   # killing these half-way can leave the system half-activated
+UNCANCELLABLE = ("switch",)   # killing these half-way can leave the system half-activated
 
 STEP_LABELS = {
     "update": "Updating flake inputs", "build": "Building", "switch": "Switching",
-    "rollback": "Rolling back", "gc": "Collecting garbage",
+    "rollback": "Rolling back",
 }
 
 
@@ -520,15 +520,6 @@ class Engine:
             shutil.copy(Path(self.cfg.directory) / "flake.lock", snap)
         except OSError as e:
             s.log.append(f"Could not record the new baseline ({e}).")
-        if self.cfg.gc_due():
-            try:
-                self._privileged("gc", ["gc", str(self.cfg.gc_days)])
-                self.cfg.last_gc = time.time()
-                self.cfg.save()
-            except Cancelled:   # the switch already succeeded: a dismissed prompt only skips the cleanup
-                s.log.append("Garbage collection skipped (the switch itself succeeded).")
-            except StepFailed:
-                s.log.append("Garbage collection failed (the switch itself succeeded).")
 
     def _summarize_build(self):
         s = self.s
@@ -553,7 +544,7 @@ class Engine:
         self._finish_step(key, lambda: self._stream(["bash", "-c", USER_PRELUDE + cmd], cwd=self.cfg.directory))
 
     def _privileged(self, key, args):
-        """Run the polkit helper (the only thing that runs as root) for switch or gc. polkit asks you to
+        """Run the polkit helper (the only thing that runs as root) to activate the system. polkit asks you to
         authenticate in your desktop's own dialog; this app never sees a password."""
         s = self.s
         if self._cancel:

@@ -58,7 +58,7 @@
             policy = "/run/current-system/sw/share/polkit-1/actions/dev.local.NixosUpdater.policy"
             helper = machine.succeed(f"grep -o '/nix/store[^<]*nixos-updater-helper' {policy}").strip()
             machine.succeed(f"head -1 {helper} | grep -q 'python3 -I'")
-            machine.succeed(f"{helper} gc 0; test $? -eq 2")   # refuses bad input, even as root
+            machine.succeed(f"{helper} bogus; test $? -eq 2")   # refuses bad input, even as root
           '';
         };
       });

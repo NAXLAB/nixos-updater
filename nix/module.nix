@@ -90,7 +90,7 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
 
-    # Switching and garbage collection ask for authentication through polkit (needs an authentication agent
+    # Switching asks for authentication through polkit (needs an authentication agent
     # in your desktop session; GNOME, KDE and DankMaterialShell have one). The package ships the policy.
     security.polkit.enable = true;
     environment.pathsToLink = [ "/share/polkit-1/actions" ];

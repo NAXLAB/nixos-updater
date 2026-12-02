@@ -5,7 +5,7 @@ It publishes its state through runstate.py, which the window reads. When it fini
 it brings the next step to you: it opens the window on the confirm dialog (rebuild / switch), or sends a
 notification (switch done, or something failed).
 
-Switching and garbage collection go through the polkit helper: polkit shows the authentication dialog,
+Switching goes through the polkit helper: polkit shows the authentication dialog,
 so this process never handles a password.
 """
 import os

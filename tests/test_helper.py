@@ -72,24 +72,17 @@ class HelperTests(unittest.TestCase):
         self.fake_run = lambda argv, **kw: SimpleNamespace(returncode=1)
         self.assertEqual(helper.activate("switch", self.system, self.fake_run), 1)
 
-    def test_gc_days_are_validated(self):
-        for bad in ("0", "3651", "-1", "7d", "7 ", "", "1e3", "٣"):
-            with self.assertRaises(helper.Refused, msg=bad):
-                helper.collect_garbage(bad, self.fake_run)
-        self.assertEqual(helper.collect_garbage("30", self.fake_run), 0)
-        self.assertEqual(self.calls[0][0][1:], ["--delete-older-than", "30d"])
-
-    def test_main_takes_only_two_shapes_and_only_as_root(self):
+    def test_main_takes_only_one_shape_and_only_as_root(self):
         real = os.geteuid
         self.addCleanup(setattr, os, "geteuid", real)
         os.geteuid = lambda: 1000
-        self.assertEqual(helper.main(["h", "gc", "30"], self.fake_run), 2)
+        self.assertEqual(helper.main(["h", "activate", "switch", self.system], self.fake_run), 2)
         os.geteuid = lambda: 0
-        for argv in (["h"], ["h", "gc"], ["h", "gc", "30", "x"], ["h", "activate", "switch"], ["h", "activate", "dry", self.system],
+        for argv in (["h"], ["h", "gc", "30"], ["h", "activate", "switch"], ["h", "activate", "dry", self.system],
                      ["h", "run", "ls"], ["h", "activate", "switch", "/bin/sh"]):
             self.assertEqual(helper.main(argv, self.fake_run), 2, argv)
         self.assertEqual(self.calls, [])
-        self.assertEqual(helper.main(["h", "gc", "30"], self.fake_run), 0)
+        self.assertEqual(helper.main(["h", "activate", "switch", self.system], self.fake_run), 0)
 
 
 if __name__ == "__main__":

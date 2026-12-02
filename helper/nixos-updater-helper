@@ -1,10 +1,9 @@
 #!@python@ -I
 """The only code in NixOS Updater that runs as root.
 
-It is started through pkexec (polkit asks the user to authenticate) and does exactly two things:
+It is started through pkexec (polkit asks the user to authenticate) and does exactly one thing:
 
     nixos-updater-helper activate switch|boot /nix/store/<hash>-nixos-system-<name>
-    nixos-updater-helper gc <days>
 
 It takes no commands, no flags and no environment from the caller (pkexec clears it). Everything it is
 given is checked before use. Standard library only, so it can be read in one sitting.
@@ -64,13 +63,6 @@ def activate(mode, path, run=subprocess.run):
     return run(cmd, env=env).returncode
 
 
-def collect_garbage(days, run=subprocess.run):
-    if not re.fullmatch(r"[0-9]{1,4}", days) or not 1 <= int(days) <= 3650:
-        raise Refused("days must be a number from 1 to 3650")
-    return run([f"{BIN}/nix-collect-garbage", "--delete-older-than", f"{int(days)}d"],
-               env={"PATH": f"{BIN}:/run/wrappers/bin", "HOME": "/root"}).returncode
-
-
 def main(argv, run=subprocess.run):
     if os.geteuid() != 0:
         print("nixos-updater-helper must run as root (through pkexec).", file=sys.stderr)
@@ -78,9 +70,7 @@ def main(argv, run=subprocess.run):
     try:
         if len(argv) == 4 and argv[1] == "activate" and argv[2] in ("switch", "boot"):
             return activate(argv[2], argv[3], run)
-        if len(argv) == 3 and argv[1] == "gc":
-            return collect_garbage(argv[2], run)
-        print("usage: nixos-updater-helper activate switch|boot STORE_PATH | gc DAYS", file=sys.stderr)
+        print("usage: nixos-updater-helper activate switch|boot STORE_PATH", file=sys.stderr)
         return 2
     except (Refused, OSError) as e:
         print(f"Refused: {e}", file=sys.stderr)

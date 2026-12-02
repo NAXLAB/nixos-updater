@@ -213,9 +213,9 @@ class Tests(Base):
         c1 = config.Config.load(); c1.save()
         c2 = config.Config.load()
         c2.last_check = 123.0; c2.save()          # e.g. the background check
-        c1.gc_days = 7; c1.save()                 # the window, which loaded earlier
+        c1.auto_build = False; c1.save()                 # the window, which loaded earlier
         c3 = config.Config.load()
-        self.assertEqual((c3.last_check, c3.gc_days), (123.0, 7))
+        self.assertEqual((c3.last_check, c3.auto_build), (123.0, False))
         c1.sync_times()
         self.assertEqual(c1.last_check, 123.0)
 
@@ -353,13 +353,6 @@ class PolkitTests(Base):
         self.run_job("switch")
         self.assertIn("polkit helper", self.eng.s.error)
 
-    def test_garbage_collection_goes_through_the_helper_after_a_switch(self):
-        self.build()
-        self.cfg.gc_enabled, self.cfg.gc_days = True, 14
-        self.run_job("switch")
-        self.assertEqual(self.pkexec_calls()[1], "/fake/nixos-updater-helper gc 14")
-        self.assertGreater(self.cfg.last_gc, 0)
-
     def test_user_commands_have_no_sudo(self):
         self.cfg.custom = {"update": "sudo true; echo after"}
         self.run_job("check")
@@ -409,12 +402,11 @@ class ReviewTwoTests(Base):
 
     def test_config_values_of_the_wrong_type_fall_back(self):
         config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        config.CONFIG_FILE.write_text(json.dumps({"gc_frequency": "hourly", "gc_days": "x", "auto_build": "yes",
+        config.CONFIG_FILE.write_text(json.dumps({"check_frequency": "hourly", "check_time": "x", "auto_build": "yes",
                                                   "custom": {"update": 5}, "directory": 3}))
         c = config.Config.load()
-        self.assertEqual((c.gc_frequency, c.gc_days, c.auto_build, c.custom), ("weekly", 30, True, {}))
+        self.assertEqual((c.check_frequency, c.check_time, c.auto_build, c.custom), ("weekly", "03:00", True, {}))
         self.assertIsInstance(c.directory, str)
-        self.assertFalse(c.gc_due())
 
     def test_dependency_only_change_is_an_update(self):
         data = json.loads((self.dir / "flake.lock").read_text())
@@ -434,6 +426,28 @@ class ReviewTwoTests(Base):
         background.run(self.cfg, launch=lambda: self.fail("should not launch"))
         self.assertEqual(self.cfg.last_check, 0)
         self.assertFalse(self.notify_rec.exists())
+
+
+class ScheduleTests(unittest.TestCase):
+    def due(self, last, now, freq="daily"):
+        c = config.Config(check_frequency=freq, check_time="06:00", last_check=last.timestamp() if last else 0)
+        return c.check_due(now)
+
+    def test_a_manual_check_before_check_time_does_not_use_up_todays_scheduled_one(self):
+        now = datetime(2026, 12, 2, 6, 0, 30)
+        self.assertTrue(self.due(datetime(2026, 12, 2, 0, 3), now))        # the case from the field
+        self.assertFalse(self.due(datetime(2026, 12, 2, 6, 0, 10), now))   # already ran at 06:00
+        self.assertFalse(self.due(datetime(2026, 12, 2, 8, 0), datetime(2026, 12, 2, 9, 0)))
+        self.assertTrue(self.due(datetime(2026, 12, 1, 8, 0), now))        # yesterday's check
+        self.assertFalse(self.due(None, datetime(2026, 12, 2, 5, 59)))     # not yet
+        self.assertTrue(self.due(None, datetime(2026, 12, 2, 5, 59) + timedelta(minutes=2)))
+
+    def test_weekly_and_monthly_still_wait_their_period(self):
+        mon = datetime(2026, 11, 30, 6, 5)
+        self.assertFalse(self.due(mon, datetime(2026, 12, 6, 12, 0), "weekly"))
+        self.assertTrue(self.due(mon, datetime(2026, 12, 7, 6, 30), "weekly"))
+        self.assertFalse(self.due(mon, datetime(2026, 12, 20, 7, 0), "monthly"))
+        self.assertTrue(self.due(mon, datetime(2026, 12, 30, 7, 0), "monthly"))
 
 
 class ReviewThreeTests(Base):
@@ -462,19 +476,17 @@ class ReviewThreeTests(Base):
         self.assertIn("./result pointing at the built NixOS system", self.eng.s.error)
         self.assertFalse((self.dir / "result").is_symlink())
 
-    # -- 2. a dismissed gc prompt doesn't hide a successful switch
-    def test_dismissed_gc_prompt_is_skipped_not_cancelled(self):
-        self.build()
-        self.cfg.gc_enabled = True
-        Path(str(self.pkexec_rc) + ".gc").write_text("126")
-        self.run_job("switch")
-        s = self.eng.s
-        self.assertIsNone(s.error)
-        self.assertIn("Switch complete.", s.log)
-        self.assertIn("Garbage collection skipped (the switch itself succeeded).", s.log)
-        self.assertNotEqual(s.log[-1], "Cancelled.")
-        self.assertEqual(self.cfg.last_gc, 0)
-        self.assertEqual(s.phase(), "uptodate")
+    def test_settings_of_older_versions_are_dropped_from_the_saved_file(self):
+        config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.CONFIG_FILE.write_text(json.dumps({"gc_days": 7, "auto_build": False,
+                                                  "custom": {"update": "u", "switch": "sudo nixos-rebuild switch"}}))
+        c = config.Config.load()
+        self.assertEqual(c.custom, {"update": "u"})
+        c.save()
+        saved = json.loads(config.CONFIG_FILE.read_text())
+        self.assertNotIn("gc_days", saved)
+        self.assertEqual(saved["custom"], {"update": "u"})
+        self.assertIs(saved["auto_build"], False)
 
     # -- 3. no wedge on a filesystem error
     def test_run_lock_failure_is_an_error_and_the_engine_recovers(self):

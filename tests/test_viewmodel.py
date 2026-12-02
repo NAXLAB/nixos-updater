@@ -47,8 +47,6 @@ class ViewModelTests(unittest.TestCase):
         self.assertEqual(viewmodel.subtitle(s, "running", cfg), "Building · 2 of 5 derivations")
         s.running = "update"
         self.assertEqual(viewmodel.subtitle(s, "running", cfg), "Running nix flake update")
-        s.running = "gc"
-        self.assertEqual(viewmodel.subtitle(s, "running", cfg), "Collecting garbage")
         s.running, s.error = None, "boom"
         self.assertEqual(viewmodel.subtitle(s, "error", cfg), "boom")
         s.inputs = [engine.FlakeInput("a", "1", "2"), engine.FlakeInput("b", "1", "1")]

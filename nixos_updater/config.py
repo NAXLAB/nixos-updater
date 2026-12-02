@@ -7,8 +7,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime
-import time
+from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
@@ -36,8 +35,7 @@ PENDING_FILE = STATE_DIR / "pending.json"
 MANAGED_FILE = Path(os.environ.get("NIXOS_UPDATER_MANAGED", "/etc/nixos-updater/managed.json"))
 
 PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}   # the one table behind every "how often" setting
-CHECK_FREQUENCIES = GC_FREQUENCIES = list(PERIOD_DAYS)
-GC_DAYS = [7, 14, 30, 60, 90]
+CHECK_FREQUENCIES = list(PERIOD_DAYS)
 
 
 # The pipeline steps. They have no built-in commands: you enter your own under "Update Pipeline".
@@ -52,11 +50,7 @@ class Config:
     check_frequency: str = "weekly"
     check_time: str = "03:00"                    # time of day the background check may start (HH:MM)
     auto_build: bool = True                      # build as soon as an update finds changes
-    gc_enabled: bool = False
-    gc_frequency: str = "weekly"
-    gc_days: int = 30
     last_check: float = 0
-    last_gc: float = 0
 
     # -- settings fixed by the NixOS module ---------------------------------
     managed_keys = frozenset()   # not a dataclass field: filled in by load()
@@ -71,17 +65,18 @@ class Config:
     # -- schedules --------------------------------------------------------
     def check_due(self, now=None):
         """Due once per period, on or after check_time. Later is fine (laptop was off at 03:00): the next
-        timer tick after the time has passed still runs it."""
+        timer tick after the time has passed still runs it. A check you ran by hand *before* today's check
+        time (00:03, say) doesn't use up today's scheduled one."""
         days = PERIOD_DAYS.get(self.check_frequency)
         if not self.auto_update or not days:
             return False
         now = now or datetime.now()
-        if self.last_check and (now.date() - datetime.fromtimestamp(self.last_check).date()).days < days:
+        hour, minute = map(int, self.check_time.split(":"))
+        if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
             return False
-        return now.strftime("%H:%M") >= self.check_time
-
-    def gc_due(self):
-        return self.gc_enabled and time.time() - self.last_gc >= PERIOD_DAYS[self.gc_frequency] * 86400
+        # the start of the current period is `days - 1` days ago, at check_time
+        period_start = (now - timedelta(days=days - 1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        return not self.last_check or self.last_check < period_start.timestamp()
 
     # -- persistence ------------------------------------------------------
     @classmethod
@@ -116,10 +111,7 @@ class Config:
             if not ok:
                 setattr(cfg, f.name, default)
         cfg.directory = normalise_directory(cfg.directory) or defaults.directory
-        if cfg.gc_frequency not in GC_FREQUENCIES:
-            cfg.gc_frequency = "weekly"
-        if cfg.gc_days not in GC_DAYS:
-            cfg.gc_days = 30
+        cfg.custom = {k: v for k, v in cfg.custom.items() if k in COMMAND_KEYS}   # drop commands of older versions
         if cfg.check_frequency not in CHECK_FREQUENCIES:   # e.g. "manual" from an older version
             cfg.check_frequency = "weekly"
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.check_time)):
@@ -138,6 +130,10 @@ class Config:
         except (OSError, ValueError):
             data = {}
         data.update(changed)
+        known = {f.name for f in fields(self)}
+        data = {k: v for k, v in data.items() if k in known}   # forget settings of older versions (gc_*, ...)
+        if isinstance(data.get("custom"), dict):
+            data["custom"] = {k: v for k, v in data["custom"].items() if k in COMMAND_KEYS}
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2))
@@ -145,12 +141,12 @@ class Config:
         self._loaded = mine
 
     def sync_times(self):
-        """Pick up last_check / last_gc written by another process (the runner or background check)."""
+        """Pick up last_check written by another process (the runner or background check)."""
         try:
             data = json.loads(CONFIG_FILE.read_text())
         except (OSError, ValueError):
             return
-        for key in ("last_check", "last_gc"):
+        for key in ("last_check",):
             if isinstance(data.get(key), (int, float)):
                 setattr(self, key, data[key])
                 if getattr(self, "_loaded", None) is not None:

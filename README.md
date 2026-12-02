@@ -22,7 +22,7 @@ NixOS module (installs the app, plus an optional background timer):
 | File | What it is |
 |---|---|
 | `nixos_updater/config.py` | Settings (JSON in `~/.config/nixos-updater/`), schedules |
-| `helper/nixos-updater-helper` | The only code that runs as root: started by `pkexec`, does `activate` and `gc` only |
+| `helper/nixos-updater-helper` | The only code that runs as root: started by `pkexec`, does `activate` only |
 | `data/dev.local.NixosUpdater.policy` | The polkit action that names the helper |
 | `nixos_updater/engine.py` | No GTK. Reads flake.lock/generation/kernel, runs the pipeline on a worker thread |
 | `nixos_updater/runner.py` | The detached job runner (`--run`, started by the window). Runs the engine, publishes its state, and brings the next step to you if the window is closed |
@@ -41,11 +41,11 @@ NixOS module (installs the app, plus an optional background timer):
 - **"Updated" inputs** = flake.lock differs from a per-directory copy in `~/.local/state/nixos-updater/snapshots/`,
   taken after every successful switch (the first run assumes your current lock is what you're running).
   **Roll Back** copies that saved flake.lock back (the app does it itself, atomically; it only restores `flake.lock`, it doesn't touch your system, and the new file is owned by you).
-- **Privileges (polkit):** your update and build commands run as *you* and need no root. The only things that
-  need root, activating the built system and garbage collection, go through `nixos-updater-helper`, started with
+- **Privileges (polkit):** your update and build commands run as *you* and need no root. The only thing that
+  needs root, activating the built system, goes through `nixos-updater-helper`, started with
   `pkexec`. polkit shows your desktop's own authentication dialog; this app never sees or stores a password.
-  The helper (`helper/nixos-updater-helper`, standard library only, short enough to read in one sitting; the package installs it unmodified, not wrapped) accepts exactly two requests:
-  `activate switch|boot /nix/store/<hash>-nixos-system-…` and `gc <days>`. It refuses anything else, checks the path
+  The helper (`helper/nixos-updater-helper`, standard library only, short enough to read in one sitting; the package installs it unmodified, not wrapped) accepts exactly one request:
+  `activate switch|boot /nix/store/<hash>-nixos-system-…`. It refuses anything else, checks the path
   is a canonical, root-owned, non-writable `nixos-system` directory in the store, sets the system profile, and runs
   that system's `switch-to-configuration` (as its own transient systemd service, like `nixos-rebuild`).
   The policy (`dev.local.NixosUpdater.run`) always requires an administrator; the answer is remembered for a few minutes.
@@ -57,7 +57,6 @@ NixOS module (installs the app, plus an optional background timer):
   command: switching activates exactly that store path, which is the one you reviewed, without evaluating or building
   again. Pipelines fail when any stage fails (`pipefail`), so `build |& nom` is safe. `sudo` inside these commands prints a
   message instead of asking for a password (a convenience, not a security boundary: they run as you anyway).
-- **Garbage collection** runs after a successful switch when it's due (`nix-collect-garbage --delete-older-than Nd`, through the helper).
 - **Background checks** (`--scheduled`, run by the module's user timer every hour): the app exits at once unless a
   check is due per Update Frequency and Update Time (it runs once per period, at the first timer wake-up at or after
   that time). If it is, it runs with **no window**: update, then build if *Build After Updating*
@@ -83,7 +82,7 @@ NixOS module (installs the app, plus an optional background timer):
 - Needs libadwaita >= 1.5 (AlertDialog, AboutDialog) and GTK >= 4.12.
 
 ## Safety notes
-- **Cancel** is hidden while switching or collecting garbage: killing `switch-to-configuration` half-way can leave
+- **Cancel** is hidden while switching: killing `switch-to-configuration` half-way can leave
   the system half-activated. (Dismissing the polkit dialog cancels cleanly: the build stays waiting.) A step that already succeeded is never reported as cancelled.
 - The fingerprint of the flake directory is taken *before* the build and compared after it; a build during which
   files changed is rejected. It covers files and symlinks (not `.git`, `result*`, editor swap files). The store path
@@ -112,3 +111,4 @@ NixOS module (installs the app, plus an optional background timer):
 - The background service runs at idle CPU/IO priority and only on AC power; its PATH includes your user profile.
 - The app id `dev.local.NixosUpdater` is a placeholder (not a domain you own); change it in the desktop file,
   policy, icon names and `window.py` together if you publish this.
+- A check you run by hand *before* today's check time doesn't use up today's scheduled check; one after it does.

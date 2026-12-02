@@ -42,7 +42,6 @@ def subtitle(s, phase, cfg):
         return {"update": f"Running {cfg.command('update')}",
                 "build": build_progress(s.progress),
                 "switch": f"Activating generation {s.new_generation or ''}",
-                "gc": "Collecting garbage",
                 "rollback": "Restoring flake.lock"}.get(s.running, "")
     if phase == "error":
         return s.error

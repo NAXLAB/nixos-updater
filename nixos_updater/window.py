@@ -1,5 +1,5 @@
 """The GTK4 / libadwaita UI. Layout mirrors the prototype, top to bottom:
-status card, flake inputs, working directory, update pipeline, roll back, garbage collection.
+status card, flake inputs, working directory, update pipeline, update options.
 
 Flow: buttons call engine.start(job), which launches a detached runner process (runner.py). The window
 only watches: every 250 ms it asks the engine (remote.py) to re-read the runner's state from disk and, if
@@ -12,9 +12,9 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango  # noqa: E402
 
-from .config import CHECK_FREQUENCIES, CHECK_TIMES, GC_DAYS, GC_FREQUENCIES, normalise_directory  # noqa: E402
+from .config import CHECK_FREQUENCIES, CHECK_TIMES, normalise_directory  # noqa: E402
 from .engine import LOG_LIMIT  # noqa: E402
 from .viewmodel import log_colour, subtitle  # noqa: E402
 from . import runstate  # noqa: E402
@@ -63,7 +63,6 @@ RUNNING = {
     "build":    ("3d-box-symbolic", "Building…"),
     "switch":   ("arrows-circle-symbolic", "Switching…"),
     "rollback": ("edit-undo-symbolic", "Rolling Back…"),
-    "gc":       ("user-trash-symbolic", "Collecting Garbage…"),
 }
 TONES = ["tone-dark", "tone-blue", "tone-green", "tone-red"]
 # terminal colours (dark theme, light theme)
@@ -134,7 +133,7 @@ class Window(Adw.ApplicationWindow):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
                        margin_top=24, margin_bottom=24, margin_start=16, margin_end=16)
         for section in (self._build_status(), self._build_inputs(), self._build_pipeline(),
-                        self._build_options(), self._build_gc()):
+                        self._build_options()):
             page.append(section)
         view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=640, child=page)))
         view.add_top_bar(Adw.HeaderBar())
@@ -256,7 +255,7 @@ class Window(Adw.ApplicationWindow):
         self.term_chevron.set_from_icon_name("pan-up-symbolic" if self.term_open else "pan-down-symbolic")
 
     # ====================================================================
-    # Flake inputs: changed rows always visible, the rest behind a bottom toggle row
+    # Flake inputs: an "All inputs" toggle row on top, changed rows always visible, the rest behind the toggle
     # ====================================================================
     def _build_inputs(self):
         self.inputs_group = Adw.PreferencesGroup(title="Flake Inputs")
@@ -283,6 +282,10 @@ class Window(Adw.ApplicationWindow):
         self.input_rows = []
         changed = [i for i in s.inputs if i.changed]
         unchanged = [i for i in s.inputs if not i.changed]
+        if unchanged:   # the "All inputs" row comes first, whether or not the unchanged ones are shown
+            self.toggle_row.set_subtitle(f"{len(unchanged)} unchanged")
+            self.toggle_chevron.set_from_icon_name("pan-up-symbolic" if self.show_unchanged else "pan-down-symbolic")
+            self.inputs_group.add(self.toggle_row)
         for i in changed + unchanged:
             row = Adw.ActionRow(title=i.name, use_markup=False)
             if i.changed:
@@ -294,10 +297,6 @@ class Window(Adw.ApplicationWindow):
                 row.set_visible(self.show_unchanged)
             self.inputs_group.add(row)
             self.input_rows.append(row)
-        if unchanged:
-            self.toggle_row.set_subtitle(f"{len(unchanged)} unchanged")
-            self.toggle_chevron.set_from_icon_name("pan-up-symbolic" if self.show_unchanged else "pan-down-symbolic")
-            self.inputs_group.add(self.toggle_row)
         self.inputs_group.set_description(
             f"{len(changed)} updated" if changed else ("" if s.inputs else "No flake.lock found in the working directory"))
 
@@ -432,32 +431,6 @@ class Window(Adw.ApplicationWindow):
     # ====================================================================
     # Roll back: its own section, since it isn't part of the pipeline
     # ====================================================================
-    def _build_gc(self):
-        group = Adw.PreferencesGroup(title="Garbage Collection",
-                                     description="Runs after a successful switch, when it is due.")
-        enabled = Adw.SwitchRow(title="Collect garbage automatically", active=self.cfg.gc_enabled)
-
-        def set_enabled(row, _p):
-            self.cfg.gc_enabled = row.get_active()
-            self.cfg.save()
-        enabled.connect("notify::active", set_enabled)
-        group.add(enabled)
-
-        def set_freq(i):
-            self.cfg.gc_frequency = GC_FREQUENCIES[i]
-            self.cfg.save()
-
-        def set_days(i):
-            self.cfg.gc_days = GC_DAYS[i]
-            self.cfg.save()
-        for row in (combo_row("Frequency", [f.capitalize() for f in GC_FREQUENCIES],
-                              GC_FREQUENCIES.index(self.cfg.gc_frequency), set_freq),
-                    combo_row("Delete Older Than", [f"{d} days" for d in GC_DAYS],
-                              GC_DAYS.index(self.cfg.gc_days) if self.cfg.gc_days in GC_DAYS else 2, set_days)):
-            enabled.bind_property("active", row, "sensitive", GObject.BindingFlags.SYNC_CREATE)
-            group.add(row)
-        return group
-
     # ====================================================================
     # Rendering: engine state -> widgets. Always on the UI thread.
     # ====================================================================
@@ -480,7 +453,7 @@ class Window(Adw.ApplicationWindow):
             self.card.remove_css_class(cls)
         self.card.add_css_class(f"tone-{tone}")
 
-        self.cancel_rev.set_reveal_child(running and s.running not in ("rollback", "switch", "gc"))   # never kill an activation
+        self.cancel_rev.set_reveal_child(running and s.running not in ("rollback", "switch"))   # never kill an activation
         self.review_rev.set_reveal_child(phase == "ready")
         show_progress = running and s.running == "build"
         self.progress_rev.set_reveal_child(show_progress)

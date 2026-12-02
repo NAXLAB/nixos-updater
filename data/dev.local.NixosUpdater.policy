@@ -7,8 +7,8 @@
     <description>Activate a NixOS system built by NixOS Updater</description>
     <message>Authentication is required to update the system</message>
     <icon_name>dev.local.NixosUpdater</icon_name>
-    <!-- Always an administrator, and the answer is remembered for a few minutes, so a switch followed by
-         garbage collection asks once. No one gets this without authenticating. -->
+    <!-- Always an administrator; the answer is remembered for a few minutes. No one gets this without
+         authenticating. -->
     <defaults>
       <allow_any>auth_admin_keep</allow_any>
       <allow_inactive>auth_admin_keep</allow_inactive>
