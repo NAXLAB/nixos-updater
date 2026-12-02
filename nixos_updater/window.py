@@ -6,7 +6,6 @@ only watches: every 250 ms it asks the engine (remote.py) to re-read the runner'
 anything changed, render() copies engine.s onto the widgets. Closing the window does not stop a job.
 """
 import re
-import time
 from pathlib import Path
 
 import gi
@@ -15,7 +14,9 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GLib, GObject, Gtk, Pango  # noqa: E402
 
-from .config import CHECK_FREQUENCIES, CHECK_TIMES, GC_DAYS, GC_FREQUENCIES  # noqa: E402
+from .config import CHECK_FREQUENCIES, CHECK_TIMES, GC_DAYS, GC_FREQUENCIES, normalise_directory  # noqa: E402
+from .engine import LOG_LIMIT  # noqa: E402
+from .viewmodel import log_colour, subtitle  # noqa: E402
 from . import runstate  # noqa: E402
 from .remote import Remote  # noqa: E402
 
@@ -86,19 +87,6 @@ def phase_view(s, phase):
     return PHASES[phase]
 
 
-def log_colour(line):
-    """Which colour a terminal line gets (None = default)."""
-    if line.startswith(("Build finished", "Switch complete", "flake.lock restored")):
-        return "green"
-    if line.startswith(("Error", "error:")):
-        return "red"
-    return None
-
-
-def clock(ts):
-    return time.strftime("%H:%M" if time.localtime(ts).tm_yday == time.localtime().tm_yday else "%b %d", time.localtime(ts))
-
-
 STEP_ICONS = {  # pipeline row status -> (icon, css class)
     "running": ("arrows-circle-symbolic", "accent"),
     "done": ("object-select-symbolic", "success"),
@@ -126,7 +114,7 @@ class Window(Adw.ApplicationWindow):
         self.cfg = cfg
         self.window_lock = runstate.hold_window_lock()   # tells the runner a window is open
         self.engine = Remote(cfg, self._show_switch_dialog)
-        self._log_shown = 0
+        self._log_shown = self._rendered = 0   # log lines shown so far (counted from the job's first line)
         self._pulse_id = 0
         self._inputs_sig = None
         self.show_unchanged = False
@@ -146,7 +134,7 @@ class Window(Adw.ApplicationWindow):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24,
                        margin_top=24, margin_bottom=24, margin_start=16, margin_end=16)
         for section in (self._build_status(), self._build_inputs(), self._build_pipeline(),
-                        self._build_options(), self._build_rollback(), self._build_gc()):
+                        self._build_options(), self._build_gc()):
             page.append(section)
         view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=Adw.Clamp(maximum_size=640, child=page)))
         view.add_top_bar(Adw.HeaderBar())
@@ -386,7 +374,16 @@ class Window(Adw.ApplicationWindow):
         self._apply_directory()
 
     def _apply_directory(self, *_):
-        self.cfg.directory = self.dir_row.get_text().strip()
+        directory = normalise_directory(self.dir_row.get_text())
+        if directory is None:   # empty or relative: refuse, and show what is really in use
+            self.dir_row.set_text(self.cfg.directory)
+            self.dir_row.add_css_class("error")   # red until a valid path is applied
+            self.dir_row.set_tooltip_text("The directory must be an absolute path (or start with ~/).")
+            return
+        self.dir_row.remove_css_class("error")
+        self.dir_row.set_tooltip_text(None)
+        self.cfg.directory = directory
+        self.dir_row.set_text(directory)
         self.cfg.save()
         self.engine.refresh()
         self.render()
@@ -435,16 +432,6 @@ class Window(Adw.ApplicationWindow):
     # ====================================================================
     # Roll back: its own section, since it isn't part of the pipeline
     # ====================================================================
-    def _build_rollback(self):
-        group = Adw.PreferencesGroup(title="Roll Back",
-                                     description="The Roll Back button runs this to restore flake.lock "
-                                                 "to what it was at the last successful switch.")
-        self.cmd_rows["rollback"] = self._command_row(group, "rollback", "Rollback command")
-        return group
-
-    # ====================================================================
-    # Garbage collection
-    # ====================================================================
     def _build_gc(self):
         group = Adw.PreferencesGroup(title="Garbage Collection",
                                      description="Runs after a successful switch, when it is due.")
@@ -488,7 +475,7 @@ class Window(Adw.ApplicationWindow):
 
         self.status_icon.set_from_icon_name(icon(icon_name))
         self.status_title.set_label(title)
-        self.status_sub.set_label(self._subtitle(s, phase))
+        self.status_sub.set_label(subtitle(s, phase, self.cfg))
         for cls in TONES:
             self.card.remove_css_class(cls)
         self.card.add_css_class(f"tone-{tone}")
@@ -524,45 +511,26 @@ class Window(Adw.ApplicationWindow):
         self._pulse_id = 0
         return GLib.SOURCE_REMOVE
 
-    def _updated_at(self):
-        """When flake.lock was last written (by this app or by hand): ' · Updated Nov 28, 14:05'."""
-        try:
-            ts = (Path(self.cfg.directory) / "flake.lock").stat().st_mtime
-        except OSError:
-            return ""
-        return " · Updated " + time.strftime("%b %d, %H:%M", time.localtime(ts)).replace(" 0", " ", 1)
-
-    def _subtitle(self, s, phase):
-        gen = f"Generation {s.generation or '?'}"
-        if phase == "running":
-            return {"update": f"Running {self.cfg.command('update')}",
-                    "build": (f"Building · {s.progress[0]} of {s.progress[1]} derivations" if s.progress and s.progress[1]
-                              else f"Building · {s.progress[0]} derivations started" if s.progress else "Starting build…"),
-                    "switch": f"Activating generation {s.new_generation or ''}",
-                    "rollback": "Restoring flake.lock"}.get(s.running, "")
-        if phase == "error":
-            return s.error
-        if phase == "updates":
-            n = sum(i.changed for i in s.inputs)
-            what = f"{n} input{'' if n == 1 else 's'} updated" if n else "Dependencies updated"
-            return f"{what} · {gen} · Linux {s.kernel}{self._updated_at()}"
-        if phase == "ready":
-            kernel = f" · Linux {s.new_kernel}" if s.new_kernel not in ("?", s.kernel) else ""
-            return f"Generation {s.new_generation} is built and waiting{kernel}"
-        if phase == "restart":
-            return f"{gen} · Restart to run Linux {s.kernel}{self._updated_at()}"
-        checked = f" · Checked {clock(self.cfg.last_check)}" if self.cfg.last_check else ""
-        return f"{gen} · Linux {s.kernel}{self._updated_at()}{checked}"
-
     def _render_log(self, s):
-        if len(s.log) < self._log_shown:        # a new job started: start the buffer over
+        total = len(s.log) + s.log_dropped
+        if total < self._log_shown:             # a new job started: start the buffer over
             self.log_buffer.set_text("")
-            self._log_shown = 0
-        new = s.log[self._log_shown:]
+            self._log_shown = self._rendered = 0
+        start = self._log_shown - s.log_dropped
+        if start < 0:                           # older lines were trimmed before we got to show them
+            self._append_log_line(f"… {-start} earlier lines not shown (see run.log in the state directory) …")
+            self._rendered += 1
+            start = 0
+        new = s.log[start:]
         for line in new:
             self._append_log_line(line)
         if new:
-            self._log_shown = len(s.log)
+            self._log_shown, self._rendered = total, self._rendered + len(new)
+            if self._rendered > LOG_LIMIT + LOG_LIMIT // 4:   # keep the text buffer bounded too
+                drop = self._rendered - LOG_LIMIT
+                _ok, cut_at = self.log_buffer.get_iter_at_line(drop)
+                self.log_buffer.delete(self.log_buffer.get_start_iter(), cut_at)
+                self._rendered -= drop
             self.log_buffer.place_cursor(self.log_buffer.get_end_iter())
             self.log_view.scroll_mark_onscreen(self.log_buffer.get_insert())
             self.terminal.set_visible(True)   # first output: the terminal appears (and stays)

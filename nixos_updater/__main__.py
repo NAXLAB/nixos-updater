@@ -3,6 +3,7 @@ import os
 import sys
 
 from .config import Config
+from .engine import JOBS
 
 
 def main():
@@ -14,7 +15,7 @@ def main():
     p.add_argument("--prompt", action="store_true",
                    help="open the window on the pending confirm-switch / confirm-build dialog "
                         "(used when a notification is clicked)")
-    p.add_argument("--run", metavar="JOB", help=argparse.SUPPRESS)   # internal: the detached job runner
+    p.add_argument("--run", metavar="JOB", choices=JOBS, help=argparse.SUPPRESS)   # internal: the detached job runner
     p.add_argument("--job-id", help=argparse.SUPPRESS)
     args = p.parse_args()
 

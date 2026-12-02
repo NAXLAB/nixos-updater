@@ -42,6 +42,25 @@
           python3 -W ignore -m unittest discover tests
           touch $out
         '';
+
+        # Boots a VM with the module: options reach managed.json, the polkit policy is found, and the file
+        # pkexec would run as root is the repo's script itself (not a generated wrapper).
+        module = pkgs.testers.runNixOSTest {
+          name = "nixos-updater-module";
+          nodes.machine = { ... }: {
+            imports = [ self.nixosModules.default ];
+            programs.nixos-updater = { enable = true; checkFrequency = "monthly"; autoBuild = true; };
+          };
+          testScript = ''
+            machine.wait_for_unit("multi-user.target")
+            machine.succeed("test -x /run/current-system/sw/bin/nixos-updater")
+            machine.succeed("grep -q monthly /etc/nixos-updater/managed.json")
+            policy = "/run/current-system/sw/share/polkit-1/actions/dev.local.NixosUpdater.policy"
+            helper = machine.succeed(f"grep -o '/nix/store[^<]*nixos-updater-helper' {policy}").strip()
+            machine.succeed(f"head -1 {helper} | grep -q 'python3 -I'")
+            machine.succeed(f"{helper} gc 0; test $? -eq 2")   # refuses bad input, even as root
+          '';
+        };
       });
 
       nixosModules.default = import ./nix/module.nix self;

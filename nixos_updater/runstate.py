@@ -7,6 +7,7 @@
 import fcntl
 import json
 import os
+from pathlib import Path
 
 from .config import STATE_DIR
 
@@ -27,6 +28,17 @@ def read():
         return json.loads(RUN_JSON.read_text())
     except (OSError, ValueError):
         return None
+
+
+def runner_alive(pid):
+    """Is `pid` still a nixos-updater runner? (A recycled pid belongs to something else.)"""
+    if pid == os.getpid():   # the window's own placeholder, written just before the runner starts
+        return True
+    try:
+        cmdline = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, ValueError, TypeError):
+        return False
+    return b"nixos_updater" in cmdline and b"--run" in cmdline
 
 
 def pid_alive(pid):

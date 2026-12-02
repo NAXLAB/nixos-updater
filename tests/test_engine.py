@@ -1,5 +1,5 @@
 """GTK-free tests: python -m unittest discover tests"""
-import json, os, shutil, stat, sys, tempfile, time, unittest
+import json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,7 +32,7 @@ class Base(unittest.TestCase):
         bin_dir = Path(tempfile.mkdtemp())
         self.pkexec_rec, self.pkexec_rc = bin_dir / "pkexec.txt", bin_dir / "pkexec.rc"
         fake = bin_dir / "pkexec"
-        fake.write_text(f'#!/bin/sh\necho "$@" >> {self.pkexec_rec}\n[ -f {self.pkexec_rc} ] && exit $(cat {self.pkexec_rc})\nexit 0\n')
+        fake.write_text(f'#!/bin/sh\necho "$@" >> {self.pkexec_rec}\n[ -f {self.pkexec_rc}.$2 ] && exit $(cat {self.pkexec_rc}.$2)\n[ -f {self.pkexec_rc} ] && exit $(cat {self.pkexec_rc})\nexit 0\n')
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         os.environ["NIXOS_UPDATER_HELPER"] = "/fake/nixos-updater-helper"
         self.addCleanup(os.environ.pop, "NIXOS_UPDATER_HELPER", None)
@@ -267,14 +267,6 @@ class Tests(Base):
         self.assertEqual(s.steps["build"], "failed")
 
 
-def shq(s):
-    return "'" + s.replace("'", "'\\''") + "'"
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PolkitTests(Base):
     def pkexec_calls(self):
         return self.pkexec_rec.read_text().splitlines() if self.pkexec_rec.exists() else []
@@ -442,3 +434,209 @@ class ReviewTwoTests(Base):
         background.run(self.cfg, launch=lambda: self.fail("should not launch"))
         self.assertEqual(self.cfg.last_check, 0)
         self.assertFalse(self.notify_rec.exists())
+
+
+class ReviewThreeTests(Base):
+    def pkexec_calls(self):
+        return self.pkexec_rec.read_text().splitlines() if self.pkexec_rec.exists() else []
+
+    def build(self):
+        self.cfg.custom = {"build": BUILD}
+        self.run_job("rebuild")
+        self.assertIsNone(self.eng.s.error, self.eng.s.log)
+
+    # -- 1. a failed build is a failed build
+    def test_pipeline_failure_fails_the_build_even_with_an_old_result(self):
+        os.makedirs(self.dir / "h-nixos-system-old")
+        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-old")
+        self.cfg.custom = {"build": "echo 'error: build failed'; false | cat"}   # like `nixos-rebuild build |& nom`
+        self.run_job("rebuild")
+        self.assertIn("exit status 1", self.eng.s.error)
+        self.assertFalse(self.eng.s.built)
+
+    def test_build_that_makes_nothing_fails_instead_of_reusing_the_old_result(self):
+        os.makedirs(self.dir / "h-nixos-system-old")
+        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-old")
+        self.cfg.custom = {"build": "true"}
+        self.run_job("rebuild")
+        self.assertIn("./result pointing at the built NixOS system", self.eng.s.error)
+        self.assertFalse((self.dir / "result").is_symlink())
+
+    # -- 2. a dismissed gc prompt doesn't hide a successful switch
+    def test_dismissed_gc_prompt_is_skipped_not_cancelled(self):
+        self.build()
+        self.cfg.gc_enabled = True
+        Path(str(self.pkexec_rc) + ".gc").write_text("126")
+        self.run_job("switch")
+        s = self.eng.s
+        self.assertIsNone(s.error)
+        self.assertIn("Switch complete.", s.log)
+        self.assertIn("Garbage collection skipped (the switch itself succeeded).", s.log)
+        self.assertNotEqual(s.log[-1], "Cancelled.")
+        self.assertEqual(self.cfg.last_gc, 0)
+        self.assertEqual(s.phase(), "uptodate")
+
+    # -- 3. no wedge on a filesystem error
+    def test_run_lock_failure_is_an_error_and_the_engine_recovers(self):
+        real = self.eng._acquire_run_lock
+        self.eng._acquire_run_lock = lambda: (_ for _ in ()).throw(OSError(37, "No locks available"))
+        self.run_job("rebuild")
+        self.assertIsNone(self.eng.s.running)
+        self.assertIn("Unexpected error", self.eng.s.error)
+        self.eng._acquire_run_lock = real
+        self.cfg.custom = {"build": BUILD}
+        self.run_job("rebuild")
+        self.assertIsNone(self.eng.s.error)
+
+    # -- 4. a stale saved build is dropped once, not re-hashed forever
+    def test_stale_pending_build_is_deleted_once(self):
+        self.build()
+        (self.dir / "edited.nix").write_text("changed after the build")
+        calls = []
+        real = engine.Engine._source_hash
+        engine.Engine._source_hash = lambda self_: calls.append(1) or real(self_)
+        self.addCleanup(setattr, engine.Engine, "_source_hash", real)
+        window = engine.Engine(self.cfg, lambda: None, self._offer)
+        self.assertFalse(config.PENDING_FILE.exists())
+        calls.clear()
+        for _ in range(20):
+            window._load_pending()
+        self.assertEqual(calls, [])   # no hashing at all once it is gone
+
+    def test_stale_build_of_another_directory_is_left_alone(self):
+        self.build()
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other, True)
+        (other / "flake.lock").write_text(lock({"nixpkgs": "zzz"}))
+        engine.Engine(config.Config(directory=str(other)), lambda: None, self._offer)
+        self.assertTrue(config.PENDING_FILE.exists())
+
+    # -- 5. fingerprint
+    def test_fingerprint_sees_directory_symlinks_and_nested_result_files(self):
+        (self.dir / "laptop").mkdir(); (self.dir / "desktop").mkdir()
+        (self.dir / "current").symlink_to("laptop")
+        (self.dir / "modules").mkdir()
+        (self.dir / "modules" / "result-handler.nix").write_text("a")
+        before = self.eng._source_hash()
+        (self.dir / "current").unlink(); (self.dir / "current").symlink_to("desktop")
+        after_link = self.eng._source_hash()
+        self.assertNotEqual(before, after_link)
+        (self.dir / "modules" / "result-handler.nix").write_text("b")
+        self.assertNotEqual(after_link, self.eng._source_hash())
+
+    def test_fingerprint_ignores_top_level_build_links_and_swap_files(self):
+        before = self.eng._source_hash()
+        (self.dir / "h-nixos-system-x").mkdir()
+        (self.dir / "result").symlink_to("h-nixos-system-x")
+        (self.dir / "result-doc").symlink_to("h-nixos-system-x")
+        (self.dir / ".flake.nix.swp").write_text("vim")
+        (self.dir / "flake.nix~").write_text("backup")
+        self.assertEqual(before, self.eng._source_hash())
+
+    # -- 6. directory validation
+    def test_directory_must_be_absolute_and_nonempty(self):
+        self.assertIsNone(config.normalise_directory(""))
+        self.assertIsNone(config.normalise_directory("  "))
+        self.assertIsNone(config.normalise_directory("relative/dir"))
+        self.assertEqual(config.normalise_directory("~/nixos-config"), os.path.expanduser("~/nixos-config"))
+        self.assertEqual(config.normalise_directory("/etc/nixos/../nixos/"), "/etc/nixos")
+
+    def test_empty_directory_in_the_config_file_falls_back_to_the_default(self):
+        config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        config.CONFIG_FILE.write_text(json.dumps({"directory": ""}))
+        self.assertEqual(config.Config.load().directory, config.Config().directory)
+
+    def test_job_in_an_empty_directory_does_nothing(self):
+        self.cfg.directory = ""
+        self.cfg.custom = {"update": "touch should-not-exist"}
+        self.run_job("check")
+        self.assertIn("doesn't exist", self.eng.s.error)
+        self.assertFalse(Path("should-not-exist").exists())
+
+    # -- 8. smaller items
+    def test_next_generation_is_highest_plus_one(self):
+        profiles = self.dir / "profiles"
+        profiles.mkdir()
+        for n in (5, 41):
+            (profiles / f"system-{n}-link").symlink_to("/nowhere")
+        (profiles / "system").symlink_to("system-5-link")   # booted into an old one
+        old = engine.SYSTEM_PROFILE
+        engine.SYSTEM_PROFILE = profiles / "system"
+        self.addCleanup(setattr, engine, "SYSTEM_PROFILE", old)
+        self.assertEqual(engine.next_generation(), 42)
+        self.build()
+        self.assertEqual((self.eng.s.generation, self.eng.s.new_generation), (5, 42))
+
+    def test_restart_is_needed_when_the_initrd_changes_even_with_the_same_kernel(self):
+        def system(name, initrd):
+            d = self.dir / name
+            d.mkdir()
+            (d / "kernel").symlink_to(self.dir / "linux-6.12.1")
+            (d / "initrd").symlink_to(self.dir / initrd)
+            return d
+        (self.dir / "linux-6.12.1").write_text("")
+        for n in ("initrd-a", "initrd-b"):
+            (self.dir / n).write_text(n)
+        old = engine.CURRENT, engine.BOOTED
+        self.addCleanup(lambda: setattr(engine, "CURRENT", old[0]) or setattr(engine, "BOOTED", old[1]))
+        engine.BOOTED, engine.CURRENT = system("booted", "initrd-a"), system("current", "initrd-a")
+        self.eng.refresh(force=True)
+        self.assertFalse(self.eng.s.restart)
+        engine.CURRENT = system("current2", "initrd-b")
+        self.eng.refresh(force=True)
+        self.assertTrue(self.eng.s.restart)
+
+    def test_units_failed_exit_code_still_counts_as_a_switch(self):
+        self.build()
+        Path(str(self.pkexec_rc) + ".activate").write_text("4")
+        self.run_job("switch")
+        s = self.eng.s
+        self.assertIsNone(s.error)
+        self.assertTrue(any("some units failed" in line for line in s.log))
+        self.assertFalse(s.built)
+        self.assertFalse(s.rollback_available)
+
+    def test_unknown_job_is_refused(self):
+        self.run_job("nonsense")
+        self.assertIn("Unknown job", self.eng.s.error)
+        r = subprocess.run([sys.executable, "-P", "-m", "nixos_updater", "--run", "nonsense"], capture_output=True,
+                           env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
+        self.assertEqual(r.returncode, 2)
+
+    def test_refresh_survives_an_unwritable_snapshot_directory(self):
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other, True)
+        (other / "flake.lock").write_text(lock({"nixpkgs": "zzz"}))
+        real = engine.shutil.copy
+        engine.shutil.copy = lambda *a, **k: (_ for _ in ()).throw(PermissionError("read-only"))
+        self.addCleanup(setattr, engine.shutil, "copy", real)
+        eng = engine.Engine(config.Config(directory=str(other)), lambda: None, self._offer)
+        self.assertEqual([i.name for i in eng.s.inputs], ["nixpkgs"])
+
+    # -- rollback is done by the app
+    def test_rollback_restores_flake_lock_without_any_command(self):
+        original = (self.dir / "flake.lock").read_text()
+        (self.dir / "flake.lock").write_text(lock({"nixpkgs": "new", "home": "bbb"}))
+        self.eng.refresh(force=True)
+        self.assertTrue(self.eng.s.rollback_available)
+        self.run_job("rollback")
+        s = self.eng.s
+        self.assertIsNone(s.error)
+        self.assertEqual((self.dir / "flake.lock").read_text(), original)
+        self.assertEqual(s.steps["rollback"], "done")
+        self.assertIn("flake.lock restored.", s.log)
+        self.assertFalse(s.rollback_available)
+
+    # -- log cap
+    def test_log_is_capped_in_memory(self):
+        self.cfg.custom = {"build": "seq 1 12000; " + BUILD}
+        self.run_job("rebuild")
+        s = self.eng.s
+        self.assertLessEqual(len(s.log), engine.LOG_LIMIT * 1.25 + 10)
+        self.assertGreater(s.log_dropped, 5000)
+        self.assertIn("12000", s.log)
+        self.assertGreaterEqual(len(s.log) + s.log_dropped, 12000)
+
+
+if __name__ == "__main__":
+    unittest.main()

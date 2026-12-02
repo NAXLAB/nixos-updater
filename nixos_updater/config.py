@@ -1,7 +1,7 @@
 """Settings, stored as JSON in ~/.config/nixos-updater/config.json.
 
-Only commands you have *edited* are stored (`custom`); everything else is
-generated from the working directory, so changing the directory updates them.
+Settings you change are saved (merged into the file, atomically); settings the NixOS module manages
+(`/etc/nixos-updater/managed.json`) override the file and are never written back.
 """
 import hashlib
 import json
@@ -16,6 +16,15 @@ CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) /
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nixos-updater"
 # Copy of flake.lock taken at the last successful switch, one per flake directory. It is the baseline
 # for "which inputs changed" and the source for Roll Back.
+def normalise_directory(text):
+    """'~/nixos-config' -> absolute path; '' or a relative path -> None (never the current directory)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    path = os.path.expanduser(text)
+    return os.path.normpath(path) if os.path.isabs(path) else None
+
+
 def snapshot_path(directory):
     key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:16]
     return STATE_DIR / "snapshots" / f"{key}.flake.lock"
@@ -26,22 +35,19 @@ PENDING_FILE = STATE_DIR / "pending.json"
 # Settings fixed by the NixOS module (programs.nixos-updater.*). Same names as the Config fields below.
 MANAGED_FILE = Path(os.environ.get("NIXOS_UPDATER_MANAGED", "/etc/nixos-updater/managed.json"))
 
-PERIODS = {"daily": 86400, "weekly": 7 * 86400, "monthly": 30 * 86400}
-CHECK_FREQUENCIES = ["daily", "weekly", "monthly"]
-GC_FREQUENCIES = ["daily", "weekly", "monthly"]
+PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}   # the one table behind every "how often" setting
+CHECK_FREQUENCIES = GC_FREQUENCIES = list(PERIOD_DAYS)
 GC_DAYS = [7, 14, 30, 60, 90]
 
 
 # The pipeline steps. They have no built-in commands: you enter your own under "Update Pipeline".
-COMMAND_KEYS = ("update", "build", "rollback")
+COMMAND_KEYS = ("update", "build")
 CHECK_TIMES = [f"{h:02d}:00" for h in range(24)]   # on the hour: the timer wakes up hourly
-PERIOD_DAYS = {"daily": 1, "weekly": 7, "monthly": 30}
-
 
 @dataclass
 class Config:
     directory: str = str(Path.home() / "nixos-config")
-    custom: dict = field(default_factory=dict)   # step -> command ("update", "build", "rollback")
+    custom: dict = field(default_factory=dict)   # step -> command ("update", "build")
     auto_update: bool = True                     # run the background check on the schedule below
     check_frequency: str = "weekly"
     check_time: str = "03:00"                    # time of day the background check may start (HH:MM)
@@ -75,7 +81,7 @@ class Config:
         return now.strftime("%H:%M") >= self.check_time
 
     def gc_due(self):
-        return self.gc_enabled and time.time() - self.last_gc >= PERIODS[self.gc_frequency]
+        return self.gc_enabled and time.time() - self.last_gc >= PERIOD_DAYS[self.gc_frequency] * 86400
 
     # -- persistence ------------------------------------------------------
     @classmethod
@@ -109,6 +115,7 @@ class Config:
                 ok = isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
             if not ok:
                 setattr(cfg, f.name, default)
+        cfg.directory = normalise_directory(cfg.directory) or defaults.directory
         if cfg.gc_frequency not in GC_FREQUENCIES:
             cfg.gc_frequency = "weekly"
         if cfg.gc_days not in GC_DAYS:

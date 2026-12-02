@@ -8,8 +8,12 @@ stdenv.mkDerivation {
   version = "0.1.0";
   src = ../.;
 
-  # wrapGAppsHook4 + gobject-introspection set GI_TYPELIB_PATH / XDG_DATA_DIRS in the wrapper.
+  # wrapGAppsHook4 + gobject-introspection provide the GTK environment (GI_TYPELIB_PATH, XDG_DATA_DIRS...).
+  # The hook would also wrap everything in $out/libexec, including the root helper, in a generated bash script.
+  # The helper must stay exactly the file in the repo (it is what pkexec runs as root), so wrapping is
+  # switched off and applied to bin/nixos-updater only (preFixup).
   nativeBuildInputs = [ wrapGAppsHook4 gobject-introspection ];
+  dontWrapGApps = true;
   buildInputs = [ gtk4 libadwaita glib adwaita-icon-theme ];
 
   dontBuild = true;
@@ -35,6 +39,10 @@ stdenv.mkDerivation {
     WRAP
     chmod +x $out/bin/nixos-updater
     runHook postInstall
+  '';
+
+  preFixup = ''
+    wrapGApp $out/bin/nixos-updater
   '';
 
   meta = {

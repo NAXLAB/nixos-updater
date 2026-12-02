@@ -65,7 +65,8 @@ class HelperTests(unittest.TestCase):
         (set_cmd, _), (switch_cmd, kw) = self.calls
         self.assertEqual(set_cmd[1:], ["-p", helper.PROFILE, "--set", self.system])
         self.assertEqual(switch_cmd[-2:], [self.system + "/bin/switch-to-configuration", "boot"])
-        self.assertEqual(set(kw["env"]) - {"LOCALE_ARCHIVE"}, {"PATH"})   # nothing from the caller
+        self.assertEqual(set(kw["env"]) - {"LOCALE_ARCHIVE"}, {"PATH", "HOME"})   # nothing from the caller
+        self.assertEqual(set(self.calls[0][1]["env"]), {"PATH", "HOME"})        # nix-env too
 
     def test_failed_profile_update_stops_before_switching(self):
         self.fake_run = lambda argv, **kw: SimpleNamespace(returncode=1)

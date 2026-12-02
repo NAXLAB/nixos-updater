@@ -1,7 +1,9 @@
 """Everything that isn't GTK: reading system/flake state and running the pipeline.
 
-The window owns an Engine, calls engine.start("check"), and re-reads engine.s
-(a State) whenever `on_change` fires. Jobs run on a worker thread.
+The window watches a runner process through remote.Remote (a subclass of Engine that reads the runner's
+published state); the runner (runner.py) owns the real Engine and calls engine.start("check") and so on. Jobs run
+on a worker thread. The engine itself never handles a password: switching and garbage collection go through the
+polkit helper.
 
 Jobs:  check            update -> (build if anything changed) -> offer switch
        rebuild          build
@@ -30,7 +32,13 @@ SYSTEM_PROFILE = Path("/nix/var/nix/profiles/system")
 
 # The update, build and rollback commands run as you, through bash, and need no root. Anything that does
 # (activating the system, garbage collection) goes through the polkit helper instead (see _privileged).
-NO_SUDO_SHIM = 'sudo() { echo "sudo is not available here: switching and garbage collection use polkit." >&2; return 1; }\n'
+# The `sudo` function below only turns a confusing "no terminal" failure into a clear message; it is not a
+# security boundary (these commands run as you anyway).
+JOBS = ("check", "rebuild", "rebuild_switch", "switch", "switch_boot", "rollback")
+LOG_LIMIT = 5000            # lines kept in memory (and shown); older ones stay in run.log
+EXIT_UNITS_FAILED = 4       # switch-to-configuration: activated, but some units failed
+# pipefail: `build |& nom` must fail when the build does, not report nom's exit status.
+USER_PRELUDE = 'set -o pipefail\nsudo() { echo "sudo is not available here: switching and garbage collection use polkit." >&2; return 1; }\n'
 HELPER_ENV = "NIXOS_UPDATER_HELPER"   # set by the package's wrapper: the installed helper, named in the polkit policy
 PKEXEC_DISMISSED, PKEXEC_DENIED = 126, 127
 
@@ -60,6 +68,14 @@ class StepFailed(Exception):
 
 
 # --- reading system state ---------------------------------------------------
+
+def _stat_key(path):
+    try:
+        st = os.stat(path)
+        return st.st_mtime_ns, st.st_size
+    except OSError:
+        return None
+
 
 def read_lock(path):
     """flake.lock -> {input name: locked rev}. Only direct inputs of the root."""
@@ -93,6 +109,21 @@ def read_lock_all(path):
 def kernel_version(system):
     m = re.search(r"linux-([\d.]+)", os.path.realpath(Path(system) / "kernel"))
     return m.group(1) if m else "?"
+
+
+def boot_files(system):
+    """What a reboot would change: kernel, initrd and kernel modules (same test nixos-rebuild-style tools use)."""
+    files = (Path(system) / name for name in ("kernel", "initrd", "kernel-modules"))
+    return tuple(os.path.realpath(f) if f.exists() else None for f in files)
+
+
+def next_generation():
+    """The number the next `nix-env --set` on the system profile will get: highest existing + 1 (not
+    current + 1: after a boot-menu rollback they differ)."""
+    name = SYSTEM_PROFILE.name
+    numbers = [int(m.group(1)) for p in SYSTEM_PROFILE.parent.glob(f"{name}-*-link")
+               if (m := re.fullmatch(rf"{re.escape(name)}-(\d+)-link", p.name))]
+    return max(numbers) + 1 if numbers else None
 
 
 def current_generation():
@@ -151,13 +182,26 @@ class State:
     rollback_available: bool = False
     generation: int | None = None
     kernel: str = "?"
-    restart: bool = False                 # running kernel != booted kernel
+    restart: bool = False                 # a reboot would change the kernel, initrd or modules
     new_generation: int | None = None
     new_kernel: str = "?"
     packages: tuple | None = None         # (changed, added, removed)
     build_seconds: float = 0
     progress: tuple | None = None         # (done, total) derivations
     log: list = field(default_factory=list)
+    log_dropped: int = 0                  # lines trimmed off the front of `log` (see trim_log)
+    log_flushed: int | None = None        # lines already written to run.log by the runner (None: no runner)
+
+    def trim_log(self):
+        """Keep the last LOG_LIMIT lines in memory; the full text is in run.log. Lines the runner has not
+        written to run.log yet are never dropped."""
+        if len(self.log) > LOG_LIMIT + LOG_LIMIT // 4:
+            drop = len(self.log) - LOG_LIMIT
+            if self.log_flushed is not None:
+                drop = min(drop, self.log_flushed - self.log_dropped)
+            if drop > 0:
+                del self.log[:drop]
+                self.log_dropped += drop
 
     def phase(self):
         if self.running:
@@ -188,27 +232,40 @@ class Engine:
         self._started = self._expected = 0   # plain-Nix build progress: derivations started / announced
         self._proc = None
         self._cancel = False
-        self.refresh()
+        self._lock_key = self._lock_cache = None     # refresh(): flake.lock parsed only when the files change
+        self._sys_at = 0.0                           # refresh(): system state re-read at most every few seconds
+        self.refresh(force=True)
         self._load_pending()
 
     # -- state ------------------------------------------------------------
-    def refresh(self):
+    def refresh(self, force=False):
         s = self.s
         lock = Path(self.cfg.directory) / "flake.lock"
         snap = snapshot_path(self.cfg.directory)
         if lock.exists() and not snap.exists():   # first run for this directory: assume lock == running system
-            snap.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(lock, snap)
-        old, new = read_lock(snap), read_lock(lock)
-        s.inputs = [FlakeInput(n, old.get(n, ""), new[n]) for n in sorted(new)]
-        s.deps_changed = read_lock_all(snap) != read_lock_all(lock) and bool(read_lock_all(lock))
-        try:
-            s.rollback_available = lock.read_bytes() != snap.read_bytes()
-        except OSError:   # no lock or no snapshot
-            s.rollback_available = False
-        s.generation = current_generation()
-        s.kernel = kernel_version(CURRENT)
-        s.restart = s.kernel != "?" and s.kernel != kernel_version(BOOTED)
+            try:
+                snap.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(lock, snap)
+            except OSError:
+                pass
+        key = (str(lock), _stat_key(lock), _stat_key(snap))
+        if key != self._lock_key:   # parsing is cheap but this runs every 250 ms while the window is open
+            old, new = read_lock(snap), read_lock(lock)
+            try:
+                rollback = lock.read_bytes() != snap.read_bytes()
+            except OSError:   # no lock or no snapshot
+                rollback = False
+            self._lock_cache = (
+                [(n, old.get(n, ""), new[n]) for n in sorted(new)],
+                read_lock_all(snap) != read_lock_all(lock) and bool(read_lock_all(lock)), rollback)
+            self._lock_key = key
+        inputs, s.deps_changed, s.rollback_available = self._lock_cache
+        s.inputs = [FlakeInput(*i) for i in inputs]
+        if force or time.monotonic() - self._sys_at > 3:
+            self._sys_at = time.monotonic()
+            s.generation = current_generation()
+            s.kernel = kernel_version(CURRENT)
+            s.restart = s.kernel != "?" and boot_files(CURRENT) != boot_files(BOOTED)
 
     # -- control ----------------------------------------------------------
     def start(self, job):
@@ -248,26 +305,26 @@ class Engine:
     # -- jobs -------------------------------------------------------------
     def _job(self, job):
         s = self.s
-        s.error, s.steps, s.log, s.progress = None, {}, [], None
+        s.error, s.steps, s.log, s.log_dropped, s.progress = None, {}, [], 0, None
+        if s.log_flushed is not None:
+            s.log_flushed = 0
         self._cancel = False
         self.busy = False
         self._started = self._expected = 0
         offer = False
+        run_lock = None
         t0 = time.time()
-        run_lock = self._acquire_run_lock()
-        if run_lock is None:    # the window and the background run must never work at the same time
-            self.busy = True
-            s.error = "Another NixOS Updater run is in progress."
-            s.running = None
-            self.notify()
-            return
         try:
-            if not Path(self.cfg.directory).is_dir():
-                raise StepFailed(f"The directory {self.cfg.directory} doesn't exist. Set it under Update Pipeline.")
+            run_lock = self._acquire_run_lock()
+            if run_lock is None:    # the window and the background run must never work at the same time
+                self.busy = True
+                raise StepFailed("Another NixOS Updater run is in progress.")
+            if job not in JOBS:
+                raise StepFailed(f"Unknown job {job!r}.")
+            if not self.cfg.directory.strip() or not Path(self.cfg.directory).is_dir():
+                raise StepFailed(f"The directory {self.cfg.directory!r} doesn't exist. Set it under Update Pipeline.")
             if job == "rollback":
-                self._step("rollback")
-                self._clear_pending()
-                s.log.append("flake.lock restored.")
+                self._rollback()
             elif job.startswith("switch"):
                 pending = self._pending()
                 if not pending:
@@ -282,7 +339,7 @@ class Engine:
                     self._step("update")
                     self.cfg.last_check = time.time()
                     self.cfg.save()
-                    self.refresh()
+                    self.refresh(force=True)
                     if not self._built_for_current_lock():
                         s.built = False          # the lock moved on: an older build is stale
                 changed = any(i.changed for i in s.inputs) or s.deps_changed
@@ -290,6 +347,8 @@ class Engine:
                     offer = True                 # nothing new, but a finished build is still waiting
                 elif job != "check" or (changed and self.cfg.auto_build):
                     fingerprint = self._source_hash()   # what the build starts from
+                    self._clear_pending()
+                    self._remove_result()        # a build that "succeeds" without making a system must fail below
                     self._step("build")
                     if self._source_hash() != fingerprint:
                         raise StepFailed("Files in the flake directory changed during the build, so it can't be "
@@ -309,19 +368,43 @@ class Engine:
         except Exception as e:   # a bug or an odd system state must show up as an error, never as a silent "up to date"
             s.error = f"Unexpected error: {type(e).__name__}: {e}"
             s.log.append(f"Error: {s.error}")
+        finally:
             for key, state in list(s.steps.items()):
                 if state == "running":
                     s.steps[key] = "failed"
-        finally:
-            run_lock.close()   # before clearing `running`, so a run started right after never finds it still held
+            if run_lock:
+                run_lock.close()   # before clearing `running`, so a run started right after never finds it still held
             s.running = None
             try:
-                self.refresh()
+                self.refresh(force=True)
             except Exception:
                 pass
             self.notify()
         if offer:
             self.offer_switch()
+
+    def _remove_result(self):
+        result = Path(self.cfg.directory) / "result"
+        if result.is_symlink():
+            result.unlink()
+
+    def _rollback(self):
+        """Put flake.lock back to the version of the last successful switch. Done here, not by a user command:
+        it is one file copy, and the new file is owned by you even if the old one was root's."""
+        s = self.s
+        lock = Path(self.cfg.directory) / "flake.lock"
+        snap = snapshot_path(self.cfg.directory)
+        if not snap.exists():
+            raise StepFailed("There is no saved flake.lock from a previous switch to go back to.")
+        s.running, s.steps["rollback"] = "rollback", "running"
+        s.log.append(f"$ restore {lock} from the last switched version")
+        self.notify()
+        tmp = lock.with_name(lock.name + ".nixos-updater.tmp")
+        shutil.copyfile(snap, tmp)
+        os.replace(tmp, lock)
+        s.steps["rollback"] = "done"
+        self._clear_pending()
+        s.log.append("flake.lock restored.")
 
     def _acquire_run_lock(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -332,19 +415,29 @@ class Engine:
         except BlockingIOError:
             f.close()
             return None
+        except OSError:
+            f.close()
+            raise
 
     # -- a finished build waiting for its switch (survives closing the window) --
     def _source_hash(self):
         """Fingerprint of the whole flake directory (not just flake.lock): a build is only 'the one you
-        reviewed' while none of the configuration files changed. Skips .git and the ./result links."""
+        reviewed' while none of the configuration files changed. Skips .git, the top-level ./result links and
+        editor swap/backup files; hashes symlinks (files and directories) by their target."""
         h = hashlib.sha256()
         root = Path(self.cfg.directory)
+
+        def skip(dirpath, name):
+            return (dirpath == str(root) and (name == "result" or name.startswith("result-"))) \
+                or name.endswith(("~", ".swp", ".swo", ".tmp")) or name.startswith(".#") \
+                or (name.startswith("#") and name.endswith("#"))
+
         for dirpath, dirs, files in os.walk(root):
             dirs[:] = sorted(d for d in dirs if d not in (".git", ".direnv", "__pycache__"))
-            for name in sorted(files):
-                if name == "result" or name.startswith("result-") or name.endswith(("~", ".swp", ".swo", ".tmp")) \
-                        or name.startswith(".#") or (name.startswith("#") and name.endswith("#")):
-                    continue   # build output links, editor swap/backup files
+            entries = [(n, True) for n in dirs if os.path.islink(os.path.join(dirpath, n))] + [(n, False) for n in files]
+            for name, is_dir_link in sorted(entries):
+                if skip(dirpath, name):
+                    continue
                 path = Path(dirpath) / name
                 try:
                     h.update(str(path.relative_to(root)).encode() + b"\0")
@@ -396,10 +489,21 @@ class Engine:
             return None
         return d
 
+    def _drop_stale_pending(self):
+        """A saved build for this directory that no longer matches its files: delete it once, instead of
+        re-hashing the directory on every poll."""
+        try:
+            d = json.loads(PENDING_FILE.read_text())
+        except (OSError, ValueError):
+            return
+        if d.get("directory") == os.path.realpath(self.cfg.directory):
+            PENDING_FILE.unlink(missing_ok=True)
+
     def _load_pending(self):
         """Pick up a build from an earlier run (e.g. the background check)."""
         d = self._pending()
         if not d:
+            self._drop_stale_pending()
             return
         s = self.s
         s.built, self._built_lock = True, d["lock"]
@@ -421,19 +525,21 @@ class Engine:
                 self._privileged("gc", ["gc", str(self.cfg.gc_days)])
                 self.cfg.last_gc = time.time()
                 self.cfg.save()
+            except Cancelled:   # the switch already succeeded: a dismissed prompt only skips the cleanup
+                s.log.append("Garbage collection skipped (the switch itself succeeded).")
             except StepFailed:
                 s.log.append("Garbage collection failed (the switch itself succeeded).")
 
     def _summarize_build(self):
         s = self.s
         result = Path(self.cfg.directory) / "result"
-        s.new_generation = (s.generation or 0) + 1
+        s.new_generation = next_generation() or (s.generation or 0) + 1
         s.new_kernel = kernel_version(result)
         s.packages = diff_closures(CURRENT, result)
 
     # -- running one command ---------------------------------------------
     def _step(self, key):
-        """Run the user's command for one step (update, build, rollback)."""
+        """Run the user's command for one step (update or build)."""
         s = self.s
         if self._cancel:   # cancelled between steps
             raise Cancelled
@@ -444,7 +550,7 @@ class Engine:
         s.running, s.steps[key] = key, "running"
         s.log.append(f"$ {cmd}")
         self.notify()
-        self._finish_step(key, lambda: self._stream(["bash", "-c", NO_SUDO_SHIM + cmd], cwd=self.cfg.directory))
+        self._finish_step(key, lambda: self._stream(["bash", "-c", USER_PRELUDE + cmd], cwd=self.cfg.directory))
 
     def _privileged(self, key, args):
         """Run the polkit helper (the only thing that runs as root) for switch or gc. polkit asks you to
@@ -470,6 +576,9 @@ class Engine:
                 raise Cancelled
             if rc == PKEXEC_DENIED:
                 raise StepFailed("Not authorized. Is a polkit authentication agent running in your session?")
+            if rc == EXIT_UNITS_FAILED and args[0] == "activate":   # the system IS activated
+                s.log.append("Activated, but some units failed to start. Check `systemctl --failed`.")
+                return 0
             return rc
         self._finish_step(key, run)
 
@@ -495,17 +604,19 @@ class Engine:
         """Run argv with no terminal and no input, adding its output (stdout and stderr) to the log."""
         s = self.s
         self._started = self._expected = 0
-        proc = self._proc = subprocess.Popen(
-            argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace", start_new_session=True)  # own process group, so Cancel can kill it all
-        for line in proc.stdout:
-            line = ANSI.sub("", line).rstrip()
-            if not line:
-                continue
-            self._track_progress(line)
-            s.log.append(line)
-            self.notify()
-        return proc.wait()
+        with subprocess.Popen(
+                argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", start_new_session=True) as proc:  # own session, so Cancel can kill it all
+            self._proc = proc
+            for line in proc.stdout:
+                line = ANSI.sub("", line).rstrip()
+                if not line:
+                    continue
+                self._track_progress(line)
+                s.log.append(line)
+                s.trim_log()
+                self.notify()
+            return proc.wait()
 
     def _track_progress(self, line):
         s = self.s

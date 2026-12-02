@@ -40,11 +40,11 @@ NixOS module (installs the app, plus an optional background timer):
   Switch dialog: *Switch now* / *On next boot* (installs it as the next boot's system without activating it now) / *Not now*.
 - **"Updated" inputs** = flake.lock differs from a per-directory copy in `~/.local/state/nixos-updater/snapshots/`,
   taken after every successful switch (the first run assumes your current lock is what you're running).
-  **Roll Back** restores that copy (you set the command; the snapshot path for your directory is `~/.local/state/nixos-updater/snapshots/<hash>.flake.lock`; it only restores flake.lock, it doesn't touch your system).
-- **Privileges (polkit):** your update, build and rollback commands run as *you* and need no root. The only things that
+  **Roll Back** copies that saved flake.lock back (the app does it itself, atomically; it only restores `flake.lock`, it doesn't touch your system, and the new file is owned by you).
+- **Privileges (polkit):** your update and build commands run as *you* and need no root. The only things that
   need root, activating the built system and garbage collection, go through `nixos-updater-helper`, started with
   `pkexec`. polkit shows your desktop's own authentication dialog; this app never sees or stores a password.
-  The helper (`helper/nixos-updater-helper`, standard library only, about 100 lines) accepts exactly two requests:
+  The helper (`helper/nixos-updater-helper`, standard library only, short enough to read in one sitting; the package installs it unmodified, not wrapped) accepts exactly two requests:
   `activate switch|boot /nix/store/<hash>-nixos-system-…` and `gc <days>`. It refuses anything else, checks the path
   is a canonical, root-owned, non-writable `nixos-system` directory in the store, sets the system profile, and runs
   that system's `switch-to-configuration` (as its own transient systemd service, like `nixos-rebuild`).
@@ -55,7 +55,8 @@ NixOS module (installs the app, plus an optional background timer):
   fails with a message saying so). Example update `nix flake update`, build `nixos-rebuild build --flake .#host`.
   The build must leave `./result` pointing at the built system (`nixos-rebuild build` does). There is no switch
   command: switching activates exactly that store path, which is the one you reviewed, without evaluating or building
-  again. `sudo` isn't available inside these commands (it prints a message).
+  again. Pipelines fail when any stage fails (`pipefail`), so `build |& nom` is safe. `sudo` inside these commands prints a
+  message instead of asking for a password (a convenience, not a security boundary: they run as you anyway).
 - **Garbage collection** runs after a successful switch when it's due (`nix-collect-garbage --delete-older-than Nd`, through the helper).
 - **Background checks** (`--scheduled`, run by the module's user timer every hour): the app exits at once unless a
   check is due per Update Frequency and Update Time (it runs once per period, at the first timer wake-up at or after
@@ -97,3 +98,17 @@ NixOS module (installs the app, plus an optional background timer):
 - Config is saved atomically, writing only the settings that process changed, so the window and the background
   check don't overwrite each other.
 - The "updated inputs" baseline and Roll Back snapshot are kept per flake directory (`snapshots/` in the state dir).
+- **Trust model.** The helper checks that what it activates is a real, root-owned `nixos-system` in the Nix store;
+  the gate is polkit authentication, the same as `sudo nixos-rebuild`. "Switch exactly what you reviewed" (the
+  fingerprint, `pending.json`, `./result`) is bookkeeping in files you own: it protects against mistakes and
+  stale builds, not against code already running as your user. The "Generation N → M" text comes from the same files.
+- **polkit defaults** are `auth_admin_keep` for all three contexts on purpose: the window runs in a systemd
+  scope, which polkit may not count as part of your login session, and `no` there would deny the switch. An
+  administrator's authentication is always required.
+- **Boot files:** "Restart" is shown when the kernel, initrd or kernel modules of the running system differ from
+  the booted one. "Generation N" for a new build is the highest existing generation + 1.
+- A switch that activates but reports failed units (exit status 4) counts as done, with a note in the log.
+- The log keeps the last 5000 lines in the window; `run.log` in the state directory has all of it.
+- The background service runs at idle CPU/IO priority and only on AC power; its PATH includes your user profile.
+- The app id `dev.local.NixosUpdater` is a placeholder (not a domain you own); change it in the desktop file,
+  policy, icon names and `window.py` together if you publish this.

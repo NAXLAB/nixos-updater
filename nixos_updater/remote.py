@@ -54,7 +54,7 @@ class Remote(Engine):
     def cancel(self):
         data = runstate.read() or {}
         pid = data.get("pid")
-        if self.s.running and pid and pid != os.getpid():
+        if self.s.running and pid and pid != os.getpid() and runstate.runner_alive(pid):   # not a recycled pid
             try:
                 os.kill(pid, signal.SIGTERM)   # the runner turns this into Engine.cancel()
             except OSError:
@@ -63,7 +63,7 @@ class Remote(Engine):
     # -- watching -----------------------------------------------------------
     def _signature(self):
         s = self.s
-        return (s.running, tuple(sorted(s.steps.items())), s.error, s.built, s.progress, len(s.log),
+        return (s.running, tuple(sorted(s.steps.items())), s.error, s.built, s.progress, len(s.log) + s.log_dropped,
                 tuple((i.name, i.old, i.new) for i in s.inputs), s.rollback_available, s.generation,
                 s.kernel, s.restart, s.new_generation, s.new_kernel, s.packages)
 
@@ -82,12 +82,12 @@ class Remote(Engine):
     def _apply(self, data):
         s = self.s
         if data.get("running") and not data.get("finished"):
-            if time.time() - data.get("updated", 0) > STALE_AFTER or not runstate.pid_alive(data.get("pid")):
+            if time.time() - data.get("updated", 0) > STALE_AFTER or not runstate.runner_alive(data.get("pid")):
                 data = {**data, "running": None, "finished": True,
                         "error": data.get("error") or "The run stopped unexpectedly (see runner.err in the state directory)."}
         job_id = data.get("job_id")
         if job_id != self._job_id:   # a different job: start its log from the top
-            self._job_id, self._log_offset, s.log = job_id, 0, []
+            self._job_id, self._log_offset, s.log, s.log_dropped = job_id, 0, [], 0
         s.running, s.steps, s.error = data.get("running"), data.get("steps") or {}, data.get("error")
         s.built = bool(data.get("built")) and self._build_still_valid()   # not an old build
         s.progress = tuple(data["progress"]) if data.get("progress") else None
@@ -113,7 +113,7 @@ class Remote(Engine):
     def _read_log(self):
         try:
             if os.path.getsize(runstate.RUN_LOG) < self._log_offset:   # the runner restarted the file
-                self._log_offset, self.s.log = 0, []
+                self._log_offset, self.s.log, self.s.log_dropped = 0, [], 0
             with open(runstate.RUN_LOG, "rb") as f:
                 f.seek(self._log_offset)
                 chunk = f.read()
@@ -123,3 +123,4 @@ class Remote(Engine):
         if chunk:
             self._log_offset += len(chunk)
             self.s.log.extend(chunk.decode("utf-8", "replace").splitlines())
+            self.s.trim_log()

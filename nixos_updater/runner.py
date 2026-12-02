@@ -10,6 +10,7 @@ so this process never handles a password.
 """
 import os
 import signal
+import sys
 import time
 
 from . import runstate
@@ -23,16 +24,20 @@ class Writer:
     def __init__(self, eng, job, job_id, offers):
         self.eng, self.job, self.job_id, self.offers = eng, job, job_id, offers
         self.written = 0
+        eng.s.log_flushed = 0
         runstate.STATE_DIR.mkdir(parents=True, exist_ok=True)
         self.log = open(runstate.RUN_LOG, "w", encoding="utf-8")   # truncates the previous job's log
 
     def flush(self, finished=False):
         s = self.eng.s
-        lines = s.log[self.written:]
+        total = len(s.log) + s.log_dropped
+        if total < self.written:   # a new job in the same runner
+            self.written = 0
+        lines = s.log[max(self.written - s.log_dropped, 0):]
         if lines:
             self.log.write("\n".join(lines) + "\n")
             self.log.flush()
-            self.written += len(lines)
+            self.written = s.log_flushed = total
         for _ in range(3):   # s.steps can change under us; just retry
             try:
                 steps = dict(s.steps)
@@ -70,14 +75,28 @@ def aftermath(eng, job):
 def main(cfg, job, job_id):
     offers = []
     eng = Engine(cfg, on_change=lambda: None, offer_switch=lambda: offers.append(1))
-    writer = Writer(eng, job, job_id, offers)
+    try:
+        writer = Writer(eng, job, job_id, offers)
+    except OSError as e:
+        print(f"nixos-updater runner: cannot write its state ({e})", file=sys.stderr)
+        return 1
+
+    def publish(finished=False):
+        # Never let a full disk or similar kill this process while the job (maybe a switch) is running.
+        try:
+            writer.flush(finished=finished)
+        except OSError as e:
+            print(f"nixos-updater runner: cannot publish state ({e})", file=sys.stderr)
+
     signal.signal(signal.SIGTERM, lambda *_: eng.cancel())   # the window's Cancel button
     eng.start(job)
-    while eng.thread.is_alive():
-        writer.flush()
-        time.sleep(0.25)
-    eng.thread.join()
-    writer.flush(finished=True)
-    writer.log.close()
+    try:
+        while eng.thread.is_alive():
+            publish()
+            time.sleep(0.25)
+        eng.thread.join()
+    finally:
+        publish(finished=True)
+        writer.log.close()
     aftermath(eng, job)
     return 0

@@ -46,11 +46,11 @@ def check_system_path(path):
 def activate(mode, path, run=subprocess.run):
     switch = check_system_path(path)
     print(f"Setting the system profile to {path}", flush=True)
-    rc = run([f"{BIN}/nix-env", "-p", PROFILE, "--set", path]).returncode
+    env = {"PATH": f"{BIN}:/run/wrappers/bin", "HOME": "/root"}
+    rc = run([f"{BIN}/nix-env", "-p", PROFILE, "--set", path], env=env).returncode
     if rc:
         return rc
     print(f"switch-to-configuration {mode}", flush=True)
-    env = {"PATH": f"{BIN}:/run/wrappers/bin"}
     if os.path.exists(LOCALE_ARCHIVE):
         env["LOCALE_ARCHIVE"] = LOCALE_ARCHIVE
     systemd_run = f"{BIN}/systemd-run"
@@ -68,7 +68,7 @@ def collect_garbage(days, run=subprocess.run):
     if not re.fullmatch(r"[0-9]{1,4}", days) or not 1 <= int(days) <= 3650:
         raise Refused("days must be a number from 1 to 3650")
     return run([f"{BIN}/nix-collect-garbage", "--delete-older-than", f"{int(days)}d"],
-               env={"PATH": f"{BIN}:/run/wrappers/bin"}).returncode
+               env={"PATH": f"{BIN}:/run/wrappers/bin", "HOME": "/root"}).returncode
 
 
 def main(argv, run=subprocess.run):

@@ -102,8 +102,15 @@ in
     systemd.user.services.nixos-updater = lib.mkIf cfg.scheduled {
       description = "NixOS Updater scheduled check";
       # bash, nix and nixos-rebuild must be on PATH (user services start with almost none).
-      environment.PATH = lib.mkForce "/run/wrappers/bin:/run/current-system/sw/bin";
-      # Stays running while a notification waits for a click, and while the window it opens stays open.
+      # %u / %h are systemd specifiers (user name, home): tools from home-manager (git, nom) are found too.
+      environment.PATH = lib.mkForce "/run/wrappers/bin:/etc/profiles/per-user/%u/bin:%h/.nix-profile/bin:/run/current-system/sw/bin";
+      unitConfig.ConditionACPower = true;   # not on battery (true on machines without one)
+      serviceConfig = {
+        Nice = 19;
+        CPUSchedulingPolicy = "idle";
+        IOSchedulingClass = "idle";
+      };
+      # Runs the check, sends the notification and exits; a clicked notification opens the window in its own scope.
       serviceConfig.ExecStart = "${cfg.package}/bin/nixos-updater --scheduled";
     };
     systemd.user.timers.nixos-updater = lib.mkIf cfg.scheduled {

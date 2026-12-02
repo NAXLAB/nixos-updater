@@ -4,7 +4,7 @@ from pathlib import Path
 
 from test_engine import Base   # also sets the XDG_* env vars before nixos_updater is imported
 
-from nixos_updater import runner, runstate  # noqa: E402
+from nixos_updater import config, engine, runner, runstate  # noqa: E402
 from nixos_updater.remote import Remote  # noqa: E402
 
 ROOT = str(Path(__file__).resolve().parent.parent)
@@ -85,6 +85,20 @@ class RunnerTests(RunnerBase):
         self.assertIn("Switch complete", self.notify_rec.read_text())
         self.assertEqual(self.opened, [])
 
+    def test_a_failing_state_file_does_not_stop_the_job(self):
+        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        real = runner.Writer.flush
+        runner.Writer.flush = lambda self, finished=False: (_ for _ in ()).throw(OSError(28, "No space left on device"))
+        self.addCleanup(setattr, runner.Writer, "flush", real)
+        self.assertEqual(self.run_runner("rebuild"), 0)
+        self.assertTrue(config.PENDING_FILE.exists())   # the build itself completed and was recorded
+
+    def test_runner_that_cannot_open_its_log_exits_cleanly(self):
+        real = runner.Writer
+        runner.Writer = lambda *a: (_ for _ in ()).throw(OSError(13, "Permission denied"))
+        self.addCleanup(setattr, runner, "Writer", real)
+        self.assertEqual(self.run_runner("rebuild"), 1)
+
     def test_window_does_not_show_a_stale_build_as_ready(self):
         self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
         self.run_runner("rebuild")
@@ -118,6 +132,17 @@ class RemoteTests(RunnerBase):
     def finish(self, r):
         self.assertTrue(wait_for(lambda: (r.poll() or True) and self.finished()), "runner did not finish")
         r.poll()
+
+    def test_long_output_is_capped_in_the_window_but_complete_on_disk(self):
+        self.open_window()
+        self.cfg.custom = {"build": "seq 1 12000; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        r = self.remote()
+        r.start("rebuild")
+        self.finish(r)
+        self.assertLessEqual(len(r.s.log), engine.LOG_LIMIT * 1.25 + 10)
+        self.assertGreater(r.s.log_dropped, 5000)
+        self.assertGreaterEqual(len(runstate.RUN_LOG.read_text().splitlines()), 12000)
+        self.assertIn("12000", r.s.log)
 
     def test_new_jobs_output_shows_even_when_the_previous_log_was_longer(self):
         self.open_window()

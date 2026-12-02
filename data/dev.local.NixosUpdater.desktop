@@ -5,3 +5,5 @@ Comment=Flake update, rebuild and switch
 Exec=nixos-updater
 Icon=dev.local.NixosUpdater
 Categories=System;Settings;
+Terminal=false
+StartupWMClass=dev.local.NixosUpdater
