@@ -55,7 +55,7 @@ class RunnerBase(Base):
 class RunnerTests(RunnerBase):
     def test_publishes_state_and_opens_the_window_when_closed(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_runner("check")
         d = runstate.read()
         self.assertTrue(d["finished"] and d["built"] and d["offer"])
@@ -66,7 +66,7 @@ class RunnerTests(RunnerBase):
     def test_open_window_shows_the_dialog_itself(self):
         self.open_window()
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_runner("check")
         self.assertEqual(self.opened, [])
 
@@ -78,7 +78,7 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.opened, [1])   # the window opens on "Rebuild & Switch?"
 
     def test_finished_switch_with_window_closed_is_a_notification(self):
-        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_runner("rebuild")
         self.opened.clear()
         self.run_runner("switch")
@@ -86,7 +86,7 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.opened, [])
 
     def test_a_failing_state_file_does_not_stop_the_job(self):
-        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         real = runner.Writer.flush
         runner.Writer.flush = lambda self, finished=False: (_ for _ in ()).throw(OSError(28, "No space left on device"))
         self.addCleanup(setattr, runner.Writer, "flush", real)
@@ -100,15 +100,24 @@ class RunnerTests(RunnerBase):
         self.assertEqual(self.run_runner("rebuild"), 1)
 
     def test_window_does_not_show_a_stale_build_as_ready(self):
-        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_runner("rebuild")
         r = Remote(self.cfg, lambda: None)
-        r.poll()
+        self.settle(r)
         self.assertTrue(r.s.built)
         (self.dir / "extra.nix").write_text("edited")
         r._pend_at = 0   # the window re-checks every few seconds
-        r.poll()
+        self.settle(r)
         self.assertFalse(r.s.built)
+
+    def settle(self, remote):
+        """Poll, wait for the background hash check the poll started, and poll again with its answer."""
+        remote.poll()
+        for _ in range(100):
+            if not remote._pend_busy:
+                break
+            time.sleep(0.05)
+        remote.poll()
 
     def test_failure_with_window_closed_notifies_and_click_opens(self):
         self.cfg.custom = {"build": "exit 2"}
@@ -135,7 +144,7 @@ class RemoteTests(RunnerBase):
 
     def test_long_output_is_capped_in_the_window_but_complete_on_disk(self):
         self.open_window()
-        self.cfg.custom = {"build": "seq 1 12000; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "seq 1 12000; mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         r = self.remote()
         r.start("rebuild")
         self.finish(r)
@@ -161,7 +170,7 @@ class RemoteTests(RunnerBase):
     def test_job_runs_in_a_detached_process_and_the_window_sees_it(self):
         self.open_window()   # a window is open: it should show the confirm dialog itself
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo '[1/2 built] x'; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo '[1/2 built] x'; mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         offers = []
         r = self.remote(offers=offers)
         r.start("check")
@@ -174,7 +183,7 @@ class RemoteTests(RunnerBase):
 
     def test_job_survives_the_window_and_a_new_window_picks_it_up(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "sleep 1; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "sleep 1; mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         first = self.remote()
         first.start("check")
         del first   # "close the window" while the job runs (nothing of it is left but its files)

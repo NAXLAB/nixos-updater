@@ -46,7 +46,7 @@ PKEXEC_DISMISSED, PKEXEC_DENIED = 126, 127
 def is_system_path(path):
     """A NixOS system in the Nix store (NIX_STORE_DIR is Nix's own override for the store location)."""
     store = os.environ.get("NIX_STORE_DIR", "/nix/store")
-    return re.fullmatch(re.escape(store) + r"/[^/]+-nixos-system-[^/]+", path) is not None
+    return re.fullmatch(re.escape(store) + r"/[0123456789abcdfghijklmnpqrsvwxyz]{32}-nixos-system-[A-Za-z0-9._+-]+", path) is not None
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 BUILD_PROGRESS = re.compile(r"\[(\d+)/(\d+) built")
 WILL_BUILD = re.compile(r"(?:these (\d+) derivations|this derivation) will be built")   # plain Nix output
@@ -133,19 +133,28 @@ def current_generation():
         return None
 
 
-def diff_closures(old, new):
-    """(changed, added, removed) package counts from `nix store diff-closures`, or None."""
+def diff_closures(old, new, on_proc=lambda proc: None):
+    """(changed, added, removed) package counts from `nix store diff-closures`, or None. on_proc gets the
+    process as soon as it starts, so the caller can kill it (Cancel)."""
     try:
-        r = subprocess.run(
-            ["nix", "--extra-experimental-features", "nix-command flakes",
-             "store", "diff-closures", str(old), str(new)],
-            capture_output=True, text=True, timeout=300)
+        with subprocess.Popen(
+                ["nix", "--extra-experimental-features", "nix-command flakes",
+                 "store", "diff-closures", str(old), str(new)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                start_new_session=True) as proc:
+            on_proc(proc)
+            try:
+                out, _ = proc.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return None
     except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode != 0:
+    if proc.returncode != 0:
         return None
     changed = added = removed = 0
-    for line in r.stdout.splitlines():
+    for line in out.splitlines():
         if ": " not in line or "→" not in line:
             continue
         left, right = line.split(": ", 1)[1].split("→", 1)
@@ -466,7 +475,7 @@ class Engine:
         s = self.s
         self._built_lock = fingerprint
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = PENDING_FILE.with_name("pending.json.tmp")
+        tmp = PENDING_FILE.with_name(f"pending.json.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps({
             "lock": self._built_lock, "system": system, "directory": os.path.realpath(self.cfg.directory),
             "generation": s.new_generation, "kernel": s.new_kernel,
@@ -526,7 +535,10 @@ class Engine:
         result = Path(self.cfg.directory) / "result"
         s.new_generation = next_generation() or (s.generation or 0) + 1
         s.new_kernel = kernel_version(result)
-        s.packages = diff_closures(CURRENT, result)
+        s.packages = diff_closures(CURRENT, result, on_proc=lambda proc: setattr(self, "_proc", proc))
+        if self._cancel:
+            self._clear_pending()   # the build exists, but was never offered for switching
+            raise Cancelled
 
     # -- running one command ---------------------------------------------
     def _step(self, key):
@@ -544,8 +556,9 @@ class Engine:
         self._finish_step(key, lambda: self._stream(["bash", "-c", USER_PRELUDE + cmd], cwd=self.cfg.directory))
 
     def _privileged(self, key, args):
-        """Run the polkit helper (the only thing that runs as root) to activate the system. polkit asks you to
-        authenticate in your desktop's own dialog; this app never sees a password."""
+        """Run the polkit helper (the only thing that runs as root) to activate the system: args is
+        ["activate", "switch"|"boot", system_path]. polkit asks you to authenticate in your desktop's own
+        dialog; this app never sees a password."""
         s = self.s
         if self._cancel:
             raise Cancelled
@@ -555,6 +568,10 @@ class Engine:
             s.steps[key] = "failed"
             raise StepFailed("This step needs the installed NixOS Updater package (its polkit helper) and pkexec, "
                              "and an open window. Install it with the NixOS module.")
+        pending = self._pending()
+        if not pending or pending["system"] != args[2]:   # re-checked right before asking
+            raise StepFailed("The configuration changed since it was built. Rebuild first, so what you switch "
+                             "to is what you reviewed.")
         argv = [pkexec, helper, *args]
         s.running, s.steps[key] = key, "running"
         s.log.append("$ " + shlex.join(["pkexec", os.path.basename(helper), *args]))
@@ -567,7 +584,7 @@ class Engine:
                 raise Cancelled
             if rc == PKEXEC_DENIED:
                 raise StepFailed("Not authorized. Is a polkit authentication agent running in your session?")
-            if rc == EXIT_UNITS_FAILED and args[0] == "activate":   # the system IS activated
+            if rc == EXIT_UNITS_FAILED:   # the system IS activated
                 s.log.append("Activated, but some units failed to start. Check `systemctl --failed`.")
                 return 0
             return rc

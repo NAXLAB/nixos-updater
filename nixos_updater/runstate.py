@@ -6,6 +6,7 @@
 """
 import fcntl
 import json
+import threading
 import os
 from pathlib import Path
 
@@ -18,7 +19,7 @@ WINDOW_LOCK = STATE_DIR / "window.lock"
 
 def write(data):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = RUN_JSON.with_suffix(".tmp")
+    tmp = RUN_JSON.with_name(f"run.json.{os.getpid()}.{threading.get_ident()}.tmp")   # one file per writer
     tmp.write_text(json.dumps(data))
     os.replace(tmp, RUN_JSON)   # atomic: a reader never sees half a file
 

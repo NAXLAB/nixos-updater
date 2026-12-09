@@ -21,7 +21,7 @@ class Remote(Engine):
         self._on_offer = on_offer
         self._job_id, self._log_offset = None, 0
         self._seen_running, self._offered = set(), set()
-        self._pend_at, self._pend_ok = 0.0, False   # the "build still valid?" answer, re-checked every few seconds
+        self._pend_at, self._pend_ok, self._pend_busy = 0.0, False, False   # the "build still valid?" answer, re-checked every few seconds
         self.poll()
 
     # -- starting / cancelling ----------------------------------------------
@@ -89,6 +89,8 @@ class Remote(Engine):
         if job_id != self._job_id:   # a different job: start its log from the top
             self._job_id, self._log_offset, s.log, s.log_dropped = job_id, 0, [], 0
         s.running, s.steps, s.error = data.get("running"), data.get("steps") or {}, data.get("error")
+        if data.get("finished") and data.get("built") and job_id in self._seen_running and job_id not in self._offered:
+            self._pend_ok, self._pend_at = True, time.time()   # the runner has just verified this build
         s.built = bool(data.get("built")) and self._build_still_valid()   # not an old build
         s.progress = tuple(data["progress"]) if data.get("progress") else None
         s.new_generation, s.new_kernel = data.get("new_generation"), data.get("new_kernel") or "?"
@@ -105,10 +107,18 @@ class Remote(Engine):
                 self._on_offer()
 
     def _build_still_valid(self):
-        """Hashing the flake directory isn't free, so not on every 250 ms poll."""
-        if time.time() - self._pend_at > 5:
-            self._pend_ok, self._pend_at = self._pending() is not None, time.time()
+        """Hashing the flake directory isn't free: it happens in a thread, at most every 5 seconds, and the
+        window keeps the last answer meanwhile (never blocking the GTK main loop)."""
+        if time.time() - self._pend_at > 5 and not self._pend_busy:
+            self._pend_busy = True
+            threading.Thread(target=self._check_pending, daemon=True).start()
         return self._pend_ok
+
+    def _check_pending(self):
+        try:
+            self._pend_ok = self._pending() is not None
+        finally:
+            self._pend_at, self._pend_busy = time.time(), False
 
     def _read_log(self):
         try:

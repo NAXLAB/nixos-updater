@@ -23,8 +23,23 @@ NIX_BASE32 = "0123456789abcdfghijklmnpqrsvwxyz"
 SYSTEM_NAME = re.compile(rf"[{NIX_BASE32}]{{32}}-nixos-system-[A-Za-z0-9._+-]+")
 
 
+# Exit codes. pkexec itself uses 126 (dialog dismissed) and 127 (not authorized), and switch-to-configuration
+# uses 4 ("activated, but some units failed"). A failing child must never be mistaken for pkexec's answer, so
+# those two numbers are replaced by FAILED before we return them.
+FAILED = 1
+REFUSED = 2
+PKEXEC_CODES = (126, 127)
+
+
 class Refused(Exception):
     pass
+
+
+def child_status(rc, what):
+    if rc in PKEXEC_CODES:
+        print(f"{what} exited with status {rc}", file=sys.stderr, flush=True)
+        return FAILED
+    return rc
 
 
 def check_system_path(path):
@@ -48,7 +63,7 @@ def activate(mode, path, run=subprocess.run):
     env = {"PATH": f"{BIN}:/run/wrappers/bin", "HOME": "/root"}
     rc = run([f"{BIN}/nix-env", "-p", PROFILE, "--set", path], env=env).returncode
     if rc:
-        return rc
+        return child_status(rc, "nix-env")
     print(f"switch-to-configuration {mode}", flush=True)
     if os.path.exists(LOCALE_ARCHIVE):
         env["LOCALE_ARCHIVE"] = LOCALE_ARCHIVE
@@ -60,21 +75,21 @@ def activate(mode, path, run=subprocess.run):
                "--service-type=exec", "--unit=nixos-updater-switch-to-configuration", "--wait", switch, mode]
     else:
         cmd = [switch, mode]
-    return run(cmd, env=env).returncode
+    return child_status(run(cmd, env=env).returncode, "switch-to-configuration")
 
 
 def main(argv, run=subprocess.run):
     if os.geteuid() != 0:
         print("nixos-updater-helper must run as root (through pkexec).", file=sys.stderr)
-        return 2
+        return REFUSED
     try:
         if len(argv) == 4 and argv[1] == "activate" and argv[2] in ("switch", "boot"):
             return activate(argv[2], argv[3], run)
         print("usage: nixos-updater-helper activate switch|boot STORE_PATH", file=sys.stderr)
-        return 2
+        return REFUSED
     except (Refused, OSError) as e:
         print(f"Refused: {e}", file=sys.stderr)
-        return 2
+        return REFUSED
 
 
 if __name__ == "__main__":

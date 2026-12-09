@@ -18,7 +18,7 @@ def lock(revs):
     return json.dumps({"nodes": nodes, "root": "root", "version": 7})
 
 
-BUILD = "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"
+BUILD = "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"
 
 
 class Base(unittest.TestCase):
@@ -128,7 +128,7 @@ class Tests(Base):
 
     def test_pending_build_survives_a_new_engine(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("check")
         self.assertEqual(self.eng.s.phase(), "ready")
         again = engine.Engine(self.cfg, lambda: None, self._offer)   # e.g. the window opened later
@@ -139,7 +139,7 @@ class Tests(Base):
 
     def test_check_does_not_rebuild_a_finished_build(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("check")
         self.cfg.custom["update"] = "true"
         self.cfg.custom["build"] = "false"      # would fail if it ran again
@@ -161,7 +161,7 @@ class Tests(Base):
 
     def test_background_notifies_and_click_opens_ui(self):
         self.new_lock()
-        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         launched = []
         background.run(self.cfg, launch=lambda: launched.append(1))
         self.assertIn("Ready to switch", self.notify_rec.read_text())
@@ -201,7 +201,7 @@ class Tests(Base):
 
     def test_switch_refused_when_files_changed_after_build(self):
         marker = self.dir / "ran"
-        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertTrue(self.eng.s.built)
         (self.dir / "configuration.nix").write_text("changed after review")
@@ -294,15 +294,15 @@ class PolkitTests(Base):
     def test_on_next_boot_uses_the_boot_mode(self):
         self.build()
         self.run_job("switch_boot")
-        self.assertRegex(self.pkexec_calls()[0], r"activate boot .*h-nixos-system-x$")
+        self.assertRegex(self.pkexec_calls()[0], r"activate boot .*0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x$")
         self.assertIn("Staged for the next boot.", self.eng.s.log)
 
     def test_switch_activates_exactly_the_reviewed_path(self):
         self.build()
         reviewed = os.path.realpath(self.dir / "result")
-        os.makedirs(self.dir / "h-nixos-system-other")
+        os.makedirs(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-other")
         (self.dir / "result").unlink()
-        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-other")   # ./result swapped after review
+        (self.dir / "result").symlink_to(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-other")   # ./result swapped after review
         self.run_job("switch")
         self.assertIn("Rebuild first", self.eng.s.error)
         self.assertEqual(self.pkexec_calls(), [])
@@ -389,13 +389,13 @@ class ReviewTwoTests(Base):
         self.assertIsNone(self.eng.s.running)
 
     def test_files_changed_during_build_are_rejected(self):
-        self.cfg.custom = {"build": "echo x > added.nix; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "echo x > added.nix; mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertIn("changed during the build", self.eng.s.error)
         self.assertFalse(self.eng.s.built)
 
     def test_after_switch_failure_still_clears_the_pending_build(self):
-        self.cfg.custom = {"build": "mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+        self.cfg.custom = {"build": "mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("rebuild")
         self.run_job("switch")
         self.assertFalse(config.PENDING_FILE.exists())
@@ -417,7 +417,7 @@ class ReviewTwoTests(Base):
 
     def test_plain_nix_progress_lines(self):
         self.cfg.custom = {"build": "echo 'these 3 derivations will be built:'; echo \"building '/nix/store/a.drv'...\"; "
-                                    "echo \"building '/nix/store/b.drv'...\"; mkdir -p h-nixos-system-x && ln -sfn $PWD/h-nixos-system-x result"}
+                                    "echo \"building '/nix/store/b.drv'...\"; mkdir -p 0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x && ln -sfn $PWD/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x result"}
         self.run_job("rebuild")
         self.assertEqual(self.eng.s.progress, (2, 3))
 
@@ -461,20 +461,43 @@ class ReviewThreeTests(Base):
 
     # -- 1. a failed build is a failed build
     def test_pipeline_failure_fails_the_build_even_with_an_old_result(self):
-        os.makedirs(self.dir / "h-nixos-system-old")
-        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-old")
+        os.makedirs(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-old")
+        (self.dir / "result").symlink_to(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-old")
         self.cfg.custom = {"build": "echo 'error: build failed'; false | cat"}   # like `nixos-rebuild build |& nom`
         self.run_job("rebuild")
         self.assertIn("exit status 1", self.eng.s.error)
         self.assertFalse(self.eng.s.built)
 
     def test_build_that_makes_nothing_fails_instead_of_reusing_the_old_result(self):
-        os.makedirs(self.dir / "h-nixos-system-old")
-        (self.dir / "result").symlink_to(self.dir / "h-nixos-system-old")
+        os.makedirs(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-old")
+        (self.dir / "result").symlink_to(self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-old")
         self.cfg.custom = {"build": "true"}
         self.run_job("rebuild")
         self.assertIn("./result pointing at the built NixOS system", self.eng.s.error)
         self.assertFalse((self.dir / "result").is_symlink())
+
+    def test_engine_and_helper_agree_on_what_a_system_path_is(self):
+        import importlib.machinery, importlib.util
+        path = Path(__file__).resolve().parent.parent / "helper" / "nixos-updater-helper"
+        loader = importlib.machinery.SourceFileLoader("helper_agree", str(path))
+        helper = importlib.util.module_from_spec(importlib.util.spec_from_loader("helper_agree", loader))
+        loader.exec_module(helper)
+        store, good = helper.STORE, "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-host-26.05"
+        os.environ["NIX_STORE_DIR"] = store
+        cases = [f"{store}/{good}", f"{store}/x-nixos-system-host", f"{store}/{good[:-5]}/../x",
+                 f"{store}/0123456789abcdfghijklmnpqrsvwxyz-nixos-system-", f"{store}/{good}/bin",
+                 f"{store}/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-nixos-system-x", f"/tmp/{good}", f"{store}/{good} x",
+                 f"{store}/{good[:31]}-nixos-system-x"]
+        for case in cases:
+            self.assertEqual(engine.is_system_path(case), bool(
+                os.path.dirname(case) == store and helper.SYSTEM_NAME.fullmatch(os.path.basename(case))), case)
+
+    def test_switch_is_refused_if_the_flake_changed_after_the_check(self):
+        self.build()
+        (self.dir / "late.nix").write_text("edited after the build")
+        self.run_job("switch")
+        self.assertIn("configuration changed", self.eng.s.error)
+        self.assertEqual(self.pkexec_calls(), [])
 
     def test_settings_of_older_versions_are_dropped_from_the_saved_file(self):
         config.CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -538,9 +561,9 @@ class ReviewThreeTests(Base):
 
     def test_fingerprint_ignores_top_level_build_links_and_swap_files(self):
         before = self.eng._source_hash()
-        (self.dir / "h-nixos-system-x").mkdir()
-        (self.dir / "result").symlink_to("h-nixos-system-x")
-        (self.dir / "result-doc").symlink_to("h-nixos-system-x")
+        (self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x").mkdir()
+        (self.dir / "result").symlink_to("0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x")
+        (self.dir / "result-doc").symlink_to("0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x")
         (self.dir / ".flake.nix.swp").write_text("vim")
         (self.dir / "flake.nix~").write_text("backup")
         self.assertEqual(before, self.eng._source_hash())

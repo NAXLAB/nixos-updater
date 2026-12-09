@@ -72,6 +72,15 @@ class HelperTests(unittest.TestCase):
         self.fake_run = lambda argv, **kw: SimpleNamespace(returncode=1)
         self.assertEqual(helper.activate("switch", self.system, self.fake_run), 1)
 
+    def test_a_failing_child_never_looks_like_a_pkexec_answer(self):
+        for child_rc, expected in ((126, 1), (127, 1), (4, 4), (1, 1), (0, 0)):
+            self.calls.clear()
+            run = lambda argv, **kw: SimpleNamespace(returncode=child_rc)
+            self.assertEqual(helper.activate("switch", self.system, run), expected, child_rc)   # nix-env's code
+        outcomes = iter((0, 127))
+        run = lambda argv, **kw: SimpleNamespace(returncode=next(outcomes))
+        self.assertEqual(helper.activate("switch", self.system, run), 1)   # switch-to-configuration's code
+
     def test_main_takes_only_one_shape_and_only_as_root(self):
         real = os.geteuid
         self.addCleanup(setattr, os, "geteuid", real)
