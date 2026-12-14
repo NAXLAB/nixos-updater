@@ -91,9 +91,7 @@ class Tests(Base):
 
     def test_build_failure_then_rollback(self):
         (self.dir / "new.lock").write_text(lock({"nixpkgs": "zzz", "home": "bbb"}))
-        self.cfg.custom = {"update": "cp new.lock flake.lock",
-                           "build": "echo boom; exit 3",
-                           "rollback": f"cp {self.snap()} flake.lock"}
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": "echo boom; exit 3"}
         self.run_job("check")
         s = self.eng.s
         self.assertEqual(s.phase(), "error")
@@ -289,7 +287,6 @@ class PolkitTests(Base):
         system = os.path.realpath(self.dir / "result")
         self.assertEqual(self.pkexec_calls(), [f"/fake/nixos-updater-helper activate switch {system}"])
         self.assertEqual(s.phase(), "uptodate")
-        self.assertFalse(s.rollback_available)
 
     def test_on_next_boot_uses_the_boot_mode(self):
         self.build()
@@ -629,7 +626,6 @@ class ReviewThreeTests(Base):
         self.assertIsNone(s.error)
         self.assertTrue(any("some units failed" in line for line in s.log))
         self.assertFalse(s.built)
-        self.assertFalse(s.rollback_available)
 
     def test_unknown_job_is_refused(self):
         self.run_job("nonsense")
@@ -649,10 +645,17 @@ class ReviewThreeTests(Base):
         self.assertEqual([i.name for i in eng.s.inputs], ["nixpkgs"])
 
     # -- rollback is done by the app
-    def test_rollback_restores_flake_lock_without_any_command(self):
+    def update_then(self, *jobs):
+        self.new_lock("new")
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": BUILD}
+        for job in jobs:
+            self.run_job(job)
+
+    def test_an_update_backs_up_flake_lock_and_rollback_restores_it(self):
         original = (self.dir / "flake.lock").read_text()
-        (self.dir / "flake.lock").write_text(lock({"nixpkgs": "new", "home": "bbb"}))
-        self.eng.refresh(force=True)
+        self.assertFalse(self.eng.s.rollback_available)   # nothing to go back to yet
+        self.update_then("check")
+        self.assertEqual(config.backup_path(self.dir).read_text(), original)
         self.assertTrue(self.eng.s.rollback_available)
         self.run_job("rollback")
         s = self.eng.s
@@ -660,7 +663,36 @@ class ReviewThreeTests(Base):
         self.assertEqual((self.dir / "flake.lock").read_text(), original)
         self.assertEqual(s.steps["rollback"], "done")
         self.assertIn("flake.lock restored.", s.log)
-        self.assertFalse(s.rollback_available)
+        self.assertFalse(s.rollback_available)   # lock == backup again
+
+    def test_rollback_still_works_after_switching_to_the_update(self):
+        original = (self.dir / "flake.lock").read_text()
+        self.update_then("check")
+        self.run_job("switch")
+        self.assertIsNone(self.eng.s.error)
+        self.assertTrue(self.eng.s.rollback_available)   # the switch didn't touch the backup
+        self.run_job("rollback")
+        self.assertEqual((self.dir / "flake.lock").read_text(), original)
+
+    def test_an_update_that_changes_nothing_keeps_the_earlier_backup(self):
+        original = (self.dir / "flake.lock").read_text()
+        self.update_then("check")
+        self.cfg.custom["update"] = "true"
+        self.run_job("check")
+        self.assertEqual(config.backup_path(self.dir).read_text(), original)
+        self.assertTrue(self.eng.s.rollback_available)
+
+    def test_a_failed_update_that_changed_the_lock_is_still_backed_up(self):
+        original = (self.dir / "flake.lock").read_text()
+        self.new_lock("half")
+        self.cfg.custom = {"update": "cp new.lock flake.lock; exit 1"}
+        self.run_job("check")
+        self.assertEqual(config.backup_path(self.dir).read_text(), original)
+        self.assertTrue(self.eng.s.rollback_available)
+
+    def test_rollback_without_a_backup_says_so(self):
+        self.run_job("rollback")
+        self.assertIn("no backup", self.eng.s.error)
 
     # -- log cap
     def test_log_is_capped_in_memory(self):

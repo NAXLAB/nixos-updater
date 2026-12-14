@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import PENDING_FILE, STATE_DIR, snapshot_path
+from .config import PENDING_FILE, STATE_DIR, backup_path, snapshot_path
 
 CURRENT = Path("/run/current-system")
 BOOTED = Path("/run/booted-system")
@@ -257,12 +257,13 @@ class Engine:
                 shutil.copy(lock, snap)
             except OSError:
                 pass
-        key = (str(lock), _stat_key(lock), _stat_key(snap))
+        backup = backup_path(self.cfg.directory)
+        key = (str(lock), _stat_key(lock), _stat_key(snap), _stat_key(backup))
         if key != self._lock_key:   # parsing is cheap but this runs every 250 ms while the window is open
             old, new = read_lock(snap), read_lock(lock)
             try:
-                rollback = lock.read_bytes() != snap.read_bytes()
-            except OSError:   # no lock or no snapshot
+                rollback = lock.read_bytes() != backup.read_bytes()   # something to go back to
+            except OSError:   # no lock, or no backup yet
                 rollback = False
             self._lock_cache = (
                 [(n, old.get(n, ""), new[n]) for n in sorted(new)],
@@ -345,7 +346,7 @@ class Engine:
                 self._after_switch()
             else:
                 if job == "check":
-                    self._step("update")
+                    self._update_step()
                     self.cfg.last_check = time.time()
                     self.cfg.save()
                     self.refresh(force=True)
@@ -398,22 +399,45 @@ class Engine:
             result.unlink()
 
     def _rollback(self):
-        """Put flake.lock back to the version of the last successful switch. Done here, not by a user command:
-        it is one file copy, and the new file is owned by you even if the old one was root's."""
+        """Put flake.lock back to the copy taken before the last update changed it. Done here, not by a user
+        command: it is one file copy, and the new file is owned by you even if the old one was root's."""
         s = self.s
         lock = Path(self.cfg.directory) / "flake.lock"
-        snap = snapshot_path(self.cfg.directory)
-        if not snap.exists():
-            raise StepFailed("There is no saved flake.lock from a previous switch to go back to.")
+        backup = backup_path(self.cfg.directory)
+        if not backup.exists():
+            raise StepFailed("There is no backup of flake.lock to go back to: one is saved each time an "
+                             "update changes it.")
         s.running, s.steps["rollback"] = "rollback", "running"
-        s.log.append(f"$ restore {lock} from the last switched version")
+        s.log.append(f"$ restore {lock} from the copy saved before the last update")
         self.notify()
         tmp = lock.with_name(lock.name + ".nixos-updater.tmp")
-        shutil.copyfile(snap, tmp)
+        shutil.copyfile(backup, tmp)
         os.replace(tmp, lock)
         s.steps["rollback"] = "done"
         self._clear_pending()
         s.log.append("flake.lock restored.")
+
+    def _update_step(self):
+        """Run the update command, keeping the flake.lock it started from. The copy is only kept if the
+        command really changed the lock, so an update that finds nothing doesn't overwrite an earlier backup."""
+        lock = Path(self.cfg.directory) / "flake.lock"
+        try:
+            before = lock.read_bytes()
+        except OSError:
+            before = None
+        try:
+            self._step("update")
+        finally:
+            try:
+                if before is not None and lock.read_bytes() != before:
+                    backup = backup_path(self.cfg.directory)
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = backup.with_name(f"{backup.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                    tmp.write_bytes(before)
+                    os.replace(tmp, backup)
+                    self.s.log.append("Saved the previous flake.lock (Roll Back restores it).")
+            except OSError as e:
+                self.s.log.append(f"Could not back up flake.lock ({e}).")
 
     def _acquire_run_lock(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)

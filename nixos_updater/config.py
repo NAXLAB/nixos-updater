@@ -13,8 +13,10 @@ from pathlib import Path
 
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "nixos-updater" / "config.json"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nixos-updater"
-# Copy of flake.lock taken at the last successful switch, one per flake directory. It is the baseline
-# for "which inputs changed" and the source for Roll Back.
+# Two copies of flake.lock per flake directory, in the state directory:
+#   snapshots/  taken at the last successful switch: the baseline for "which inputs changed".
+#   backups/    taken just before an update command changed flake.lock: what Roll Back restores. It survives
+#               switching, so an update can still be undone after you have switched to it.
 def normalise_directory(text):
     """'~/nixos-config' -> absolute path; '' or a relative path -> None (never the current directory)."""
     text = (text or "").strip()
@@ -27,6 +29,11 @@ def normalise_directory(text):
 def snapshot_path(directory):
     key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:16]
     return STATE_DIR / "snapshots" / f"{key}.flake.lock"
+
+
+def backup_path(directory):
+    key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:16]
+    return STATE_DIR / "backups" / f"{key}.flake.lock"
 
 
 # A finished build that hasn't been switched to yet (so a later window can offer the switch).

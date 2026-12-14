@@ -40,7 +40,7 @@ NixOS module (installs the app, plus an optional background timer):
   Switch dialog: *Switch now* / *On next boot* (installs it as the next boot's system without activating it now) / *Not now*.
 - **"Updated" inputs** = flake.lock differs from a per-directory copy in `~/.local/state/nixos-updater/snapshots/`,
   taken after every successful switch (the first run assumes your current lock is what you're running).
-  **Roll Back** copies that saved flake.lock back (the app does it itself, atomically; it only restores `flake.lock`, it doesn't touch your system, and the new file is owned by you).
+  **Roll Back** copies the flake.lock that was saved just before the last update changed it back (the app does it itself, atomically; it only restores `flake.lock`, it doesn't touch your system, and the new file is owned by you).
 - **Privileges (polkit):** your update and build commands run as *you* and need no root. The only thing that
   needs root, activating the built system, goes through `nixos-updater-helper`, started with
   `pkexec`. polkit shows your desktop's own authentication dialog; this app never sees or stores a password.
@@ -96,7 +96,7 @@ NixOS module (installs the app, plus an optional background timer):
   build. Edit anything afterwards and Switch refuses until you rebuild.
 - Config is saved atomically, writing only the settings that process changed, so the window and the background
   check don't overwrite each other.
-- The "updated inputs" baseline and Roll Back snapshot are kept per flake directory (`snapshots/` in the state dir).
+- The "updated inputs" baseline (`snapshots/`, refreshed on every switch) and the Roll Back copy (`backups/`, saved before each update that changes flake.lock, kept across switches) are per flake directory, in the state dir.
 - **Trust model.** The helper checks that what it activates is a real, root-owned `nixos-system` in the Nix store;
   the gate is polkit authentication, the same as `sudo nixos-rebuild`. "Switch exactly what you reviewed" (the
   fingerprint, `pending.json`, `./result`) is bookkeeping in files you own: it protects against mistakes and
