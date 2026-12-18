@@ -364,12 +364,18 @@ class Engine:
                         raise StepFailed("Files in the flake directory changed during the build, so it can't be "
                                          "trusted for switching. Run it again.")
                     system = self._built_system()
-                    s.built = True
-                    s.log.append("Build finished. Nothing has been activated yet.")
-                    s.build_seconds = time.time() - t0
-                    self._summarize_build()
-                    self._save_pending(fingerprint, system)
-                    offer = job in ("check", "rebuild_switch")
+                    if os.path.realpath(CURRENT) == system:
+                        s.log.append("Build finished. It is the system that is already running: nothing to switch to.")
+                    else:
+                        s.built = True
+                        s.log.append("Build finished. Nothing has been activated yet.")
+                        s.build_seconds = time.time() - t0
+                        self._summarize_build()
+                        self._save_pending(fingerprint, system)
+                        offer = job in ("check", "rebuild_switch")
+                elif job == "check":   # say why, so a missing build can be explained from the log
+                    s.log.append("No flake input changed: nothing to build." if not changed else
+                                 "Inputs changed, but \"Build After Updating\" is off: not building.")
         except Cancelled:
             s.log.append("Cancelled.")
         except StepFailed as e:

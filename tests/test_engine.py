@@ -113,6 +113,25 @@ class Tests(Base):
         self.assertIsNone(self.eng.s.running)
         self.assertIsNone(self.eng.s.error)
 
+    def test_a_build_identical_to_the_running_system_is_not_offered(self):
+        self.new_lock()
+        self.cfg.custom = {"update": "cp new.lock flake.lock", "build": BUILD}
+        real = engine.CURRENT
+        engine.CURRENT = self.dir / "0123456789abcdfghijklmnpqrsvwxyz-nixos-system-x"   # what BUILD produces
+        self.addCleanup(setattr, engine, "CURRENT", real)
+        engine.CURRENT.mkdir()
+        self.run_job("check")
+        s = self.eng.s
+        self.assertIsNone(s.error, s.log)
+        self.assertFalse(s.built)
+        self.assertEqual(self.offered, 0)
+        self.assertIn("nothing to switch to", s.log[-1])
+
+    def test_the_log_says_why_nothing_was_built(self):
+        self.cfg.custom = {"update": "true", "build": "false"}
+        self.run_job("check")
+        self.assertIn("No flake input changed: nothing to build.", self.eng.s.log)
+
     def test_auto_build_off_stops_after_update(self):
         self.new_lock()
         self.cfg.auto_build = False

@@ -159,7 +159,7 @@ class RemoteTests(RunnerBase):
         r = self.remote()
         r.start("check")
         self.finish(r)
-        self.assertEqual(len(r.s.log), 301)   # the window has now read a long log
+        self.assertGreaterEqual(len(r.s.log), 301)   # the window has now read a long log
         self.cfg.custom = {"update": "echo fresh output"}
         self.cfg.save()
         r.start("check")

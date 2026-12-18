@@ -75,6 +75,7 @@ def run(cfg, launch=launch_ui):
     eng.start("check")
     eng.thread.join()
     s = eng.s
+    print("\n".join(s.log[-40:]), flush=True)   # into the journal: `journalctl --user -u nixos-updater`
     if eng.busy:                    # the window is already doing something: try again at the next tick
         return 0
     cfg.last_check = time.time()    # also on failure, so a broken setup notifies once per period, not hourly
