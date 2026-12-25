@@ -54,12 +54,13 @@ in
     };
 
     checkTime = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "([01][0-9]|2[0-3]):[0-5][0-9]");
+      type = lib.types.nullOr (lib.types.strMatching "([01][0-9]|2[0-3]):00");
       default = null;
       example = "03:00";
       description = ''
-        Time of day (HH:MM, 24 h) from which the background check may run. The timer only wakes up every
-        timerInterval, so the check starts at the first wake-up at or after this time. null leaves it to the app.
+        Hour of day (HH:00, 24 h, whole hours only) from which the background check may run. The timer only
+        wakes up every timerInterval, so the check starts at the first wake-up at or after this time. null leaves
+        it to the app.
       '';
     };
 
@@ -76,7 +77,8 @@ in
       description = ''
         Install a user timer that runs `nixos-updater --scheduled`. That runs without a window: if a check is due
         (see checkFrequency) it updates and, if autoBuild is on, builds, then sends a notification. Clicking the
-        notification opens the app on the confirm-switch (or confirm-build) dialog. Nothing is switched without that.
+        notification opens the app on the confirm-switch (or confirm-build) dialog; the window never opens by
+        itself. Nothing is switched without that confirmation.
       '';
     };
 

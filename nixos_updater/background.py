@@ -1,22 +1,23 @@
-"""Unattended run, used by `nixos-updater --scheduled`: no window, no GTK.
+"""Desktop notifications and detached processes, no GTK. Used by the runner (runner.py).
 
-Updates the flake (and builds, if auto-build is on), then sends a desktop notification. Clicking it opens
-the app with --prompt, which lands on the confirm-build or confirm-switch dialog. Nothing is ever switched
-without that confirmation, and nothing here needs root.
+A notification that can be clicked is shown by a small detached process (`--notify-wait`) so the job that
+sent it can exit at once. It stays on screen until it is clicked or dismissed, however long that takes, and a
+click opens the app with --prompt, which lands on the confirm-build or confirm-switch dialog.
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
-import time
+from pathlib import Path
 
-from .engine import Engine
-
-NOTIFY_WAIT = 12 * 3600   # how long to wait for a click before giving up
+from . import config
 
 
 def notify(title, body, clickable=True):
-    """Show a notification. Returns True if the user clicked it (needs libnotify >= 0.8 for --action)."""
+    """Show a notification. Returns True if the user clicked it (needs libnotify >= 0.8 for --action).
+    A clickable one waits for the click with no time limit, so only a process that may wait calls this
+    (see announce)."""
     exe = shutil.which("notify-send")
     if not exe:
         return False
@@ -28,8 +29,11 @@ def notify(title, body, clickable=True):
             pass
         return False
     try:
-        r = subprocess.run(base + ["--action=default=Open", "--wait", title, body],
-                           capture_output=True, text=True, timeout=NOTIFY_WAIT)
+        # --expire-time=0: stays until clicked or dismissed. The hint lets daemons that support it replace
+        # yesterday's notification instead of stacking another one.
+        r = subprocess.run(base + ["--action=default=Open", "--wait", "--expire-time=0",
+                                   "--hint=string:x-canonical-private-synchronous:nixos-updater", title, body],
+                           capture_output=True, text=True, timeout=None)
         if r.returncode != 0:   # older notify-send without --action: plain, non-clickable notification
             subprocess.run(base + [title, body], capture_output=True, timeout=30)
             return False
@@ -60,36 +64,51 @@ def detached_popen(argv, **kw):
     return subprocess.Popen(cmd, start_new_session=True, **kw)
 
 
+def announce(title, body):
+    """Send a clickable notification from a process that must not wait for the click (the job runner): a detached process shows it, waits, and opens the window on a click."""
+    detached_popen(["-m", "nixos_updater", "--notify-wait", f"--title={title}", f"--body={body}"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _is_waiter(pid):
+    try:
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return b"--notify-wait" in args and any(b"nixos_updater" in a for a in args)
+
+
+def _replace_previous_waiter():
+    """Only one waiter at a time: a newer notification supersedes the one still waiting from earlier."""
+    pidfile = config.STATE_DIR / "notify-waiter.pid"
+    try:
+        old = int(pidfile.read_text())
+    except (OSError, ValueError):
+        old = 0
+    if old and old != os.getpid() and _is_waiter(old):
+        try:
+            if os.getpgid(old) == old:   # started in its own session: take notify-send down with it
+                os.killpg(old, signal.SIGTERM)
+            else:
+                os.kill(old, signal.SIGTERM)
+        except OSError:
+            pass
+    try:
+        pidfile.parent.mkdir(parents=True, exist_ok=True)
+        pidfile.write_text(str(os.getpid()))
+    except OSError:
+        pass
+
+
+def wait_for_click(title, body):
+    """The detached waiter (`--notify-wait`): show the notification, wait as long as it takes, and open the
+    window on the confirm dialog if it is clicked."""
+    _replace_previous_waiter()
+    if notify(title, body):
+        open_ui()
+    return 0
+
+
 def open_ui():
     """Open the window on the pending confirm dialog, and carry on (the window outlives us)."""
     detached_popen(["-m", "nixos_updater", "--prompt"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-
-launch_ui = open_ui   # the service ends right away; the window lives in its own scope
-
-
-def run(cfg, launch=launch_ui):
-    if not cfg.command("update").strip():   # nothing configured yet: stay quiet instead of failing every period
-        return 0
-    eng = Engine(cfg, on_change=lambda: None, offer_switch=lambda: None, headless=True)
-    eng.start("check")
-    eng.thread.join()
-    s = eng.s
-    print("\n".join(s.log[-40:]), flush=True)   # into the journal: `journalctl --user -u nixos-updater`
-    if eng.busy:                    # the window is already doing something: try again at the next tick
-        return 0
-    cfg.last_check = time.time()    # also on failure, so a broken setup notifies once per period, not hourly
-    cfg.save()
-    changed = sum(i.changed for i in s.inputs)
-    if s.error:
-        title, body = "Update failed", s.error
-    elif s.built:
-        title, body = "Ready to switch", f"Generation {s.new_generation} is built. Click to review and switch."
-    elif s.phase() == "updates":
-        what = f"{changed} flake input{'s' if changed != 1 else ''}" if changed else "Dependencies"
-        title, body = "Flake updated", f"{what} updated. Click to rebuild & switch."
-    else:
-        return 0                    # up to date: stay quiet
-    if notify(title, body):
-        launch()
-    return 0

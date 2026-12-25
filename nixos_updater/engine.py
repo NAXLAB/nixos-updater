@@ -1,8 +1,8 @@
 """Everything that isn't GTK: reading system/flake state and running the pipeline.
 
-The window watches a runner process through remote.Remote (a subclass of Engine that reads the runner's
-published state); the runner (runner.py) owns the real Engine and calls engine.start("check") and so on. Jobs run
-on a worker thread. The engine itself never handles a password: activating the system goes through the
+The runner (runner.py) owns an Engine and starts one job on it; scheduled and window-started jobs are the same
+code. The engine publishes its state live to status.py's files, and the window (remote.py) only reads them.
+Jobs run on a worker thread. The engine itself never handles a password: activating the system goes through the
 polkit helper.
 
 Jobs:  check            update -> (build if anything changed) -> offer switch
@@ -10,7 +10,6 @@ Jobs:  check            update -> (build if anything changed) -> offer switch
        rebuild_switch   build -> offer switch
        switch / switch_boot / rollback
 """
-import fcntl
 import hashlib
 import json
 import os
@@ -19,12 +18,14 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import PENDING_FILE, STATE_DIR, backup_path, snapshot_path
+from . import status
+from .config import backup_path, snapshot_path
 
 CURRENT = Path("/run/current-system")
 BOOTED = Path("/run/booted-system")
@@ -35,7 +36,7 @@ SYSTEM_PROFILE = Path("/nix/var/nix/profiles/system")
 # The `sudo` function below only turns a confusing "no terminal" failure into a clear message; it is not a
 # security boundary (these commands run as you anyway).
 JOBS = ("check", "rebuild", "rebuild_switch", "switch", "switch_boot", "rollback")
-LOG_LIMIT = 5000            # lines kept in memory (and shown); older ones stay in run.log
+LOG_LIMIT = 5000            # lines kept in memory (and shown); older ones stay in the log file
 EXIT_UNITS_FAILED = 4       # switch-to-configuration: activated, but some units failed
 # pipefail: `build |& nom` must fail when the build does, not report nom's exit status.
 USER_PRELUDE = 'set -o pipefail\nsudo() { echo "sudo is not available here: switching uses polkit." >&2; return 1; }\n'
@@ -167,6 +168,47 @@ def diff_closures(old, new, on_proc=lambda proc: None):
     return changed, added, removed
 
 
+def lock_digest(directory):
+    """Hash of flake.lock alone (None if there is none): what a waiting build was made from."""
+    try:
+        return hashlib.sha256((Path(directory) / "flake.lock").read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def source_hash(directory):
+    """Fingerprint of the whole flake directory (not just flake.lock): a build is only 'the one you
+    reviewed' while none of the configuration files changed. Skips .git, the top-level ./result links and
+    editor swap/backup files; hashes symlinks (files and directories) by their target. Walks the whole
+    tree, so never call it on the UI thread."""
+    h = hashlib.sha256()
+    root = Path(directory)
+
+    def skip(dirpath, name):
+        return (dirpath == str(root) and (name == "result" or name.startswith("result-"))) \
+            or name.endswith(("~", ".swp", ".swo", ".tmp")) or name.startswith(".#") \
+            or (name.startswith("#") and name.endswith("#"))
+
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", ".direnv", "__pycache__"))
+        entries = [(n, True) for n in dirs if os.path.islink(os.path.join(dirpath, n))] + [(n, False) for n in files]
+        for name, _is_dir_link in sorted(entries):
+            if skip(dirpath, name):
+                continue
+            path = Path(dirpath) / name
+            try:
+                h.update(str(path.relative_to(root)).encode() + b"\0")
+                if path.is_symlink():
+                    h.update(b"link:" + os.readlink(path).encode())
+                elif path.is_file():
+                    with open(path, "rb") as f:
+                        for chunk in iter(lambda: f.read(1 << 20), b""):
+                            h.update(chunk)
+            except OSError:
+                continue
+    return h.hexdigest()
+
+
 # --- state shown by the UI --------------------------------------------------
 
 @dataclass
@@ -192,18 +234,26 @@ class State:
     generation: int | None = None
     kernel: str = "?"
     restart: bool = False                 # a reboot would change the kernel, initrd or modules
-    new_generation: int | None = None
+    new_generation: int | None = None     # the waiting build (set_build)
     new_kernel: str = "?"
     packages: tuple | None = None         # (changed, added, removed)
     build_seconds: float = 0
     progress: tuple | None = None         # (done, total) derivations
     log: list = field(default_factory=list)
     log_dropped: int = 0                  # lines trimmed off the front of `log` (see trim_log)
-    log_flushed: int | None = None        # lines already written to run.log by the runner (None: no runner)
+    log_flushed: int | None = None        # lines already written to the log file (None: nothing writes one)
+
+    def set_build(self, build):
+        """Show the waiting build (the `build` record in status.json), or none."""
+        b = build or {}
+        self.built = bool(build)
+        self.new_generation, self.new_kernel = b.get("generation"), b.get("kernel") or "?"
+        self.packages = tuple(b["packages"]) if b.get("packages") else None
+        self.build_seconds = b.get("seconds") or 0
 
     def trim_log(self):
-        """Keep the last LOG_LIMIT lines in memory; the full text is in run.log. Lines the runner has not
-        written to run.log yet are never dropped."""
+        """Keep the last LOG_LIMIT lines in memory; the full text is in the log file. Lines not written
+        there yet are never dropped."""
         if len(self.log) > LOG_LIMIT + LOG_LIMIT // 4:
             drop = len(self.log) - LOG_LIMIT
             if self.log_flushed is not None:
@@ -226,29 +276,15 @@ class State:
         return "uptodate"
 
 
-# --- the pipeline -----------------------------------------------------------
+class Observer:
+    """Reads what flake.lock and the running system look like into a State. Used by the runner and the window."""
 
-class Engine:
-    def __init__(self, cfg, on_change, offer_switch, headless=False):
-        """on_change(): state changed (any thread). offer_switch(): a build is ready, ask the user
-        (any thread). headless: no window, so nothing that needs authentication can run."""
-        self.cfg, self.notify, self.headless = cfg, on_change, headless
-        self.offer_switch = offer_switch
-        self.s = State()
-        self.thread = None
-        self.busy = False            # last start() was refused: another run holds the run lock
-        self._built_lock = None      # hash of the flake.lock the waiting build was made from
-        self._started = self._expected = 0   # plain-Nix build progress: derivations started / announced
-        self._proc = None
-        self._cancel = False
-        self._lock_key = self._lock_cache = None     # refresh(): flake.lock parsed only when the files change
-        self._sys_at = 0.0                           # refresh(): system state re-read at most every few seconds
-        self.refresh(force=True)
-        self._load_pending()
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._lock_key = self._lock_cache = None     # flake.lock parsed only when the files change
+        self._sys_at = 0.0                           # system state re-read at most every few seconds
 
-    # -- state ------------------------------------------------------------
-    def refresh(self, force=False):
-        s = self.s
+    def refresh(self, s, force=False):
         lock = Path(self.cfg.directory) / "flake.lock"
         snap = snapshot_path(self.cfg.directory)
         if lock.exists() and not snap.exists():   # first run for this directory: assume lock == running system
@@ -259,7 +295,7 @@ class Engine:
                 pass
         backup = backup_path(self.cfg.directory)
         key = (str(lock), _stat_key(lock), _stat_key(snap), _stat_key(backup))
-        if key != self._lock_key:   # parsing is cheap but this runs every 250 ms while the window is open
+        if key != self._lock_key:   # parsing is cheap but the window calls this every 250 ms
             old, new = read_lock(snap), read_lock(lock)
             try:
                 rollback = lock.read_bytes() != backup.read_bytes()   # something to go back to
@@ -277,11 +313,95 @@ class Engine:
             s.kernel = kernel_version(CURRENT)
             s.restart = s.kernel != "?" and boot_files(CURRENT) != boot_files(BOOTED)
 
+
+# --- the pipeline -----------------------------------------------------------
+
+NEEDS_REBUILD = ("The configuration changed since it was built (or no build is waiting). "
+                 "Rebuild first, so what you switch to is what you reviewed.")
+PUBLISH_EVERY = 0.25   # seconds between status writes while output is streaming
+
+
+class Engine:
+    def __init__(self, cfg, on_change, offer_switch):
+        """on_change(): state changed (any thread). offer_switch(): a build is ready, ask the user (any thread)."""
+        self.cfg, self._on_change, self.offer_switch = cfg, on_change, offer_switch
+        self.s = State(log_flushed=0)
+        self.observer = Observer(cfg)
+        self.thread = None
+        self.job = self.job_id = None
+        self.busy = False            # last start() was refused: another run holds the run lock
+        self.build = None            # the waiting build (what status.json holds under "build")
+        self.offer = False           # the job just finished with a build the user should be asked about
+        self._owns = False           # we hold the run lock, so we may write status.json
+        self._log = None
+        self._written = 0            # log lines written to the log file so far
+        self._pub_at = 0.0
+        self._pub_lock = threading.Lock()
+        self._pub_timer = None       # a write postponed by the throttle, so quiet spells never leave old state on disk
+        self._started = self._expected = 0   # plain-Nix build progress: derivations started / announced
+        self._proc = None
+        self._cancel = False
+        self.refresh(force=True)
+        self._load_build()
+
+    # -- state ------------------------------------------------------------
+    def refresh(self, force=False):
+        self.observer.refresh(self.s, force)
+
+    def notify(self):
+        self._publish()
+        self._on_change()
+
+    def _load_build(self):
+        """Pick up the waiting build from status.json (made by an earlier job, say the scheduled one)."""
+        b = (status.read() or {}).get("build")
+        if isinstance(b, dict) and b.get("directory") == os.path.realpath(self.cfg.directory):
+            self.build = b
+        self.s.set_build(self.build)
+
+    def _publish(self, finished=False, force=False):
+        """Write status.json and the new log lines, at most every PUBLISH_EVERY seconds (always when
+        finished or forced). Only the process holding the run lock writes, so a refused job never touches either file."""
+        if not self._owns:
+            return
+        with self._pub_lock:
+            now = time.monotonic()
+            if not (finished or force) and now - self._pub_at < PUBLISH_EVERY:
+                if self._pub_timer is None:
+                    self._pub_timer = threading.Timer(PUBLISH_EVERY, self._publish_late)
+                    self._pub_timer.daemon = True
+                    self._pub_timer.start()
+                return
+            if self._pub_timer:
+                self._pub_timer.cancel()
+                self._pub_timer = None
+            self._pub_at = now
+            s = self.s
+            try:
+                total = len(s.log) + s.log_dropped
+                lines = s.log[max(self._written - s.log_dropped, 0):]
+                if lines:
+                    self._log.write("\n".join(lines) + "\n")
+                    self._log.flush()
+                    self._written = s.log_flushed = total
+                status.write({
+                    "job": self.job, "job_id": self.job_id, "pid": os.getpid(), "finished": finished,
+                    "running": None if finished else s.running, "steps": dict(s.steps), "error": s.error,
+                    "progress": s.progress, "log": str(status.LOG_FILE), "offer": finished and self.offer,
+                    "updated": time.time(), "build": self.build})
+            except (OSError, RuntimeError) as e:   # a full disk must not kill a job (maybe a switch) half-way
+                print(f"nixos-updater: cannot write its status ({e})", file=sys.stderr)
+
+    def _publish_late(self):
+        self._pub_timer = None
+        self._publish(force=True)
+
     # -- control ----------------------------------------------------------
-    def start(self, job):
+    def start(self, job, job_id=None):
         if self.s.running:
             return
         self.s.running = "starting"   # set here so a double click can't start two jobs
+        self.job, self.job_id = job, job_id or f"{os.getpid()}-{time.time()}"
         self.notify()
         self.thread = threading.Thread(target=self._job, args=(job,), daemon=True)
         self.thread.start()
@@ -313,22 +433,33 @@ class Engine:
                 time.sleep(0.1)
 
     # -- jobs -------------------------------------------------------------
-    def _job(self, job):
+    def _begin(self):
+        """We hold the run lock: from here this job owns status.json. The previous job's error, log and
+        messages go at once."""
         s = self.s
         s.error, s.steps, s.log, s.log_dropped, s.progress = None, {}, [], 0, None
-        if s.log_flushed is not None:
-            s.log_flushed = 0
+        s.log_flushed = self._written = 0
         self._cancel = False
-        self.busy = False
         self._started = self._expected = 0
-        offer = False
+        self.offer = False
+        status.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self._log = open(status.LOG_FILE, "w", encoding="utf-8")   # truncates the previous job's log
+        self._owns = True
+        self._pub_at = 0.0
+        self._publish()
+
+    def _job(self, job):
+        s = self.s
+        self.busy = False
+        self.offer = False
         run_lock = None
         t0 = time.time()
         try:
-            run_lock = self._acquire_run_lock()
-            if run_lock is None:    # the window and the background run must never work at the same time
+            run_lock = status.take_run_lock()
+            if run_lock is None:    # the window and a scheduled run must never work at the same time
                 self.busy = True
                 raise StepFailed("Another NixOS Updater run is in progress.")
+            self._begin()
             if job not in JOBS:
                 raise StepFailed(f"Unknown job {job!r}.")
             if not self.cfg.directory.strip() or not Path(self.cfg.directory).is_dir():
@@ -336,12 +467,10 @@ class Engine:
             if job == "rollback":
                 self._rollback()
             elif job.startswith("switch"):
-                pending = self._pending()
-                if not pending:
-                    raise StepFailed("The configuration changed since it was built (or no build is waiting). "
-                                     "Rebuild first, so what you switch to is what you reviewed.")
+                if not self.build:
+                    raise StepFailed(NEEDS_REBUILD)
                 boot = job == "switch_boot"
-                self._privileged("switch", ["activate", "boot" if boot else "switch", pending["system"]])
+                self._privileged("switch", ["activate", "boot" if boot else "switch", self.build["system"]])
                 s.log.append("Staged for the next boot." if boot else "Switch complete.")
                 self._after_switch()
             else:
@@ -350,29 +479,29 @@ class Engine:
                     self.cfg.last_check = time.time()
                     self.cfg.save()
                     self.refresh(force=True)
-                    if not self._built_for_current_lock():
-                        s.built = False          # the lock moved on: an older build is stale
+                    if self.build and self.build.get("lock") != lock_digest(self.cfg.directory):
+                        self._clear_build()      # flake.lock moved on: the waiting build is stale
                 changed = any(i.changed for i in s.inputs) or s.deps_changed
-                if job == "check" and self._built_for_current_lock():
-                    offer = True                 # nothing new, but a finished build is still waiting
+                if job == "check" and self.build:
+                    self.offer = True            # nothing new, but a finished build is still waiting
                 elif job != "check" or (changed and self.cfg.auto_build):
-                    fingerprint = self._source_hash()   # what the build starts from
-                    self._clear_pending()
+                    fingerprint = source_hash(self.cfg.directory)   # what the build starts from
+                    lock = lock_digest(self.cfg.directory)
+                    self._clear_build()
                     self._remove_result()        # a build that "succeeds" without making a system must fail below
                     self._step("build")
-                    if self._source_hash() != fingerprint:
+                    if source_hash(self.cfg.directory) != fingerprint:
                         raise StepFailed("Files in the flake directory changed during the build, so it can't be "
                                          "trusted for switching. Run it again.")
                     system = self._built_system()
                     if os.path.realpath(CURRENT) == system:
                         s.log.append("Build finished. It is the system that is already running: nothing to switch to.")
                     else:
-                        s.built = True
                         s.log.append("Build finished. Nothing has been activated yet.")
                         s.build_seconds = time.time() - t0
                         self._summarize_build()
-                        self._save_pending(fingerprint, system)
-                        offer = job in ("check", "rebuild_switch")
+                        self._save_build(fingerprint, lock, system)
+                        self.offer = True
                 elif job == "check":   # say why, so a missing build can be explained from the log
                     s.log.append("No flake input changed: nothing to build." if not changed else
                                  "Inputs changed, but \"Build After Updating\" is off: not building.")
@@ -388,6 +517,12 @@ class Engine:
             for key, state in list(s.steps.items()):
                 if state == "running":
                     s.steps[key] = "failed"
+            self.offer = self.offer and not s.error
+            self._publish(finished=True)   # while the lock is still ours
+            self._owns = False
+            if self._log:
+                self._log.close()
+                self._log = None
             if run_lock:
                 run_lock.close()   # before clearing `running`, so a run started right after never finds it still held
             s.running = None
@@ -395,8 +530,8 @@ class Engine:
                 self.refresh(force=True)
             except Exception:
                 pass
-            self.notify()
-        if offer:
+            self._on_change()
+        if self.offer:
             self.offer_switch()
 
     def _remove_result(self):
@@ -420,7 +555,7 @@ class Engine:
         shutil.copyfile(backup, tmp)
         os.replace(tmp, lock)
         s.steps["rollback"] = "done"
-        self._clear_pending()
+        self._clear_build()
         s.log.append("flake.lock restored.")
 
     def _update_step(self):
@@ -441,58 +576,11 @@ class Engine:
                     tmp = backup.with_name(f"{backup.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     tmp.write_bytes(before)
                     os.replace(tmp, backup)
-                    self.s.log.append("Saved the previous flake.lock (Roll Back restores it).")
+                    self.s.log.append("Saved the previous flake.lock (Roll back flake restores it).")
             except OSError as e:
                 self.s.log.append(f"Could not back up flake.lock ({e}).")
 
-    def _acquire_run_lock(self):
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        f = open(STATE_DIR / "run.lock", "w")
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return f
-        except BlockingIOError:
-            f.close()
-            return None
-        except OSError:
-            f.close()
-            raise
-
-    # -- a finished build waiting for its switch (survives closing the window) --
-    def _source_hash(self):
-        """Fingerprint of the whole flake directory (not just flake.lock): a build is only 'the one you
-        reviewed' while none of the configuration files changed. Skips .git, the top-level ./result links and
-        editor swap/backup files; hashes symlinks (files and directories) by their target."""
-        h = hashlib.sha256()
-        root = Path(self.cfg.directory)
-
-        def skip(dirpath, name):
-            return (dirpath == str(root) and (name == "result" or name.startswith("result-"))) \
-                or name.endswith(("~", ".swp", ".swo", ".tmp")) or name.startswith(".#") \
-                or (name.startswith("#") and name.endswith("#"))
-
-        for dirpath, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in (".git", ".direnv", "__pycache__"))
-            entries = [(n, True) for n in dirs if os.path.islink(os.path.join(dirpath, n))] + [(n, False) for n in files]
-            for name, is_dir_link in sorted(entries):
-                if skip(dirpath, name):
-                    continue
-                path = Path(dirpath) / name
-                try:
-                    h.update(str(path.relative_to(root)).encode() + b"\0")
-                    if path.is_symlink():
-                        h.update(b"link:" + os.readlink(path).encode())
-                    elif path.is_file():
-                        with open(path, "rb") as f:
-                            for chunk in iter(lambda: f.read(1 << 20), b""):
-                                h.update(chunk)
-                except OSError:
-                    continue
-        return h.hexdigest()
-
-    def _built_for_current_lock(self):
-        return self.s.built and self._built_lock == self._source_hash()
-
+    # -- the waiting build (kept in status.json, so it survives closing the window) --
     def _built_system(self):
         """The store path ./result points at. Switching activates exactly this path, so it must be a system."""
         system = os.path.realpath(Path(self.cfg.directory) / "result")
@@ -501,58 +589,32 @@ class Engine:
                              "(`nixos-rebuild build` does). It points at " + system)
         return system
 
-    def _save_pending(self, fingerprint, system):
+    def _save_build(self, fingerprint, lock, system):
         s = self.s
-        self._built_lock = fingerprint
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = PENDING_FILE.with_name(f"pending.json.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps({
-            "lock": self._built_lock, "system": system, "directory": os.path.realpath(self.cfg.directory),
-            "generation": s.new_generation, "kernel": s.new_kernel,
-            "packages": s.packages, "seconds": s.build_seconds}))
-        os.replace(tmp, PENDING_FILE)
+        self.build = {
+            "system": system, "directory": os.path.realpath(self.cfg.directory), "fingerprint": fingerprint,
+            "lock": lock, "generation": s.new_generation, "kernel": s.new_kernel, "packages": s.packages,
+            "seconds": s.build_seconds}
+        s.set_build(self.build)
+        self._publish(force=True)
 
-    def _clear_pending(self):
-        self._built_lock = None
-        self.s.built = False
-        PENDING_FILE.unlink(missing_ok=True)
+    def _clear_build(self):
+        self.build = None
+        self.s.set_build(None)
+        self._publish(force=True)
 
-    def _pending(self):
-        """The saved build, if it is still the one for this directory's current files and ./result exists."""
-        try:
-            d = json.loads(PENDING_FILE.read_text())
-        except (OSError, ValueError):
-            return None
-        if (d.get("directory") != os.path.realpath(self.cfg.directory) or d.get("lock") != self._source_hash()
-                or os.path.realpath(Path(self.cfg.directory) / "result") != d.get("system")):
-            return None
-        return d
-
-    def _drop_stale_pending(self):
-        """A saved build for this directory that no longer matches its files: delete it once, instead of
-        re-hashing the directory on every poll."""
-        try:
-            d = json.loads(PENDING_FILE.read_text())
-        except (OSError, ValueError):
-            return
-        if d.get("directory") == os.path.realpath(self.cfg.directory):
-            PENDING_FILE.unlink(missing_ok=True)
-
-    def _load_pending(self):
-        """Pick up a build from an earlier run (e.g. the background check)."""
-        d = self._pending()
-        if not d:
-            self._drop_stale_pending()
-            return
-        s = self.s
-        s.built, self._built_lock = True, d["lock"]
-        s.new_generation, s.new_kernel = d.get("generation"), d.get("kernel", "?")
-        s.packages = tuple(d["packages"]) if d.get("packages") else None
-        s.build_seconds = d.get("seconds", 0)
+    def _verify_build(self):
+        """Right before activating: is the waiting build still exactly what was reviewed? The one place the
+        folder is hashed for a switch. If not, the build is discarded."""
+        b, root = self.build, Path(self.cfg.directory)
+        if not (b and b["directory"] == os.path.realpath(root) and os.path.realpath(root / "result") == b["system"]
+                and source_hash(root) == b["fingerprint"]):
+            self._clear_build()
+            raise StepFailed(NEEDS_REBUILD)
 
     def _after_switch(self):
         s = self.s
-        self._clear_pending()   # first: whatever goes wrong next, this build must not be switchable twice
+        self._clear_build()   # first: whatever goes wrong next, this build must not be switchable twice
         try:
             snap = snapshot_path(self.cfg.directory)
             snap.parent.mkdir(parents=True, exist_ok=True)
@@ -567,8 +629,7 @@ class Engine:
         s.new_kernel = kernel_version(result)
         s.packages = diff_closures(CURRENT, result, on_proc=lambda proc: setattr(self, "_proc", proc))
         if self._cancel:
-            self._clear_pending()   # the build exists, but was never offered for switching
-            raise Cancelled
+            raise Cancelled   # the build exists, but was never offered for switching
 
     # -- running one command ---------------------------------------------
     def _step(self, key):
@@ -594,14 +655,11 @@ class Engine:
             raise Cancelled
         helper = os.environ.get(HELPER_ENV)
         pkexec = shutil.which("pkexec", path=f"/run/wrappers/bin:{os.environ.get('PATH', '')}")
-        if self.headless or not helper or not pkexec:
+        if not helper or not pkexec:
             s.steps[key] = "failed"
-            raise StepFailed("This step needs the installed NixOS Updater package (its polkit helper) and pkexec, "
-                             "and an open window. Install it with the NixOS module.")
-        pending = self._pending()
-        if not pending or pending["system"] != args[2]:   # re-checked right before asking
-            raise StepFailed("The configuration changed since it was built. Rebuild first, so what you switch "
-                             "to is what you reviewed.")
+            raise StepFailed("This step needs the installed NixOS Updater package (its polkit helper) and pkexec. "
+                             "Install it with the NixOS module.")
+        self._verify_build()   # right before asking
         argv = [pkexec, helper, *args]
         s.running, s.steps[key] = key, "running"
         s.log.append("$ " + shlex.join(["pkexec", os.path.basename(helper), *args]))
@@ -652,6 +710,8 @@ class Engine:
                     continue
                 self._track_progress(line)
                 s.log.append(line)
+                if len(s.log) > LOG_LIMIT + LOG_LIMIT // 4:
+                    self._publish(force=True)   # write what is about to be trimmed
                 s.trim_log()
                 self.notify()
             return proc.wait()

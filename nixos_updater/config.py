@@ -6,7 +6,7 @@ Settings you change are saved (merged into the file, atomically); settings the N
 import hashlib
 import json
 import os
-import re
+import sys
 from datetime import datetime, timedelta
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -15,7 +15,7 @@ CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) /
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "nixos-updater"
 # Two copies of flake.lock per flake directory, in the state directory:
 #   snapshots/  taken at the last successful switch: the baseline for "which inputs changed".
-#   backups/    taken just before an update command changed flake.lock: what Roll Back restores. It survives
+#   backups/    taken just before an update command changed flake.lock: what Roll back flake restores. It survives
 #               switching, so an update can still be undone after you have switched to it.
 def normalise_directory(text):
     """'~/nixos-config' -> absolute path; '' or a relative path -> None (never the current directory)."""
@@ -36,8 +36,6 @@ def backup_path(directory):
     return STATE_DIR / "backups" / f"{key}.flake.lock"
 
 
-# A finished build that hasn't been switched to yet (so a later window can offer the switch).
-PENDING_FILE = STATE_DIR / "pending.json"
 # Settings fixed by the NixOS module (programs.nixos-updater.*). Same names as the Config fields below.
 MANAGED_FILE = Path(os.environ.get("NIXOS_UPDATER_MANAGED", "/etc/nixos-updater/managed.json"))
 
@@ -47,7 +45,7 @@ CHECK_FREQUENCIES = list(PERIOD_DAYS)
 
 # The pipeline steps. They have no built-in commands: you enter your own under "Update Pipeline".
 COMMAND_KEYS = ("update", "build")
-CHECK_TIMES = [f"{h:02d}:00" for h in range(24)]   # on the hour: the timer wakes up hourly
+CHECK_TIMES = [f"{h:02d}:00" for h in range(24)]   # whole hours only: the timer wakes up hourly
 
 @dataclass
 class Config:
@@ -55,7 +53,7 @@ class Config:
     custom: dict = field(default_factory=dict)   # step -> command ("update", "build")
     auto_update: bool = True                     # run the background check on the schedule below
     check_frequency: str = "weekly"
-    check_time: str = "03:00"                    # time of day the background check may start (HH:MM)
+    check_time: str = "03:00"                    # hour of day the background check may start (HH:00)
     auto_build: bool = True                      # build as soon as an update finds changes
     last_check: float = 0
 
@@ -78,11 +76,11 @@ class Config:
         if not self.auto_update or not days:
             return False
         now = now or datetime.now()
-        hour, minute = map(int, self.check_time.split(":"))
-        if now < now.replace(hour=hour, minute=minute, second=0, microsecond=0):
+        hour = int(self.check_time[:2])
+        if now < now.replace(hour=hour, minute=0, second=0, microsecond=0):
             return False
         # the start of the current period is `days - 1` days ago, at check_time
-        period_start = (now - timedelta(days=days - 1)).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        period_start = (now - timedelta(days=days - 1)).replace(hour=hour, minute=0, second=0, microsecond=0)
         return not self.last_check or self.last_check < period_start.timestamp()
 
     # -- persistence ------------------------------------------------------
@@ -121,7 +119,9 @@ class Config:
         cfg.custom = {k: v for k, v in cfg.custom.items() if k in COMMAND_KEYS}   # drop commands of older versions
         if cfg.check_frequency not in CHECK_FREQUENCIES:   # e.g. "manual" from an older version
             cfg.check_frequency = "weekly"
-        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(cfg.check_time)):
+        if cfg.check_time not in CHECK_TIMES:   # whole hours only
+            print(f"nixos-updater: check_time {cfg.check_time!r} must be a whole hour like 03:00; using 03:00",
+                  file=sys.stderr)
             cfg.check_time = "03:00"
         return cfg
 

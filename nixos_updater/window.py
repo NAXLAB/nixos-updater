@@ -1,9 +1,10 @@
 """The GTK4 / libadwaita UI. Layout mirrors the prototype, top to bottom:
 status card, flake inputs, working directory, update pipeline, update options.
 
-Flow: buttons call engine.start(job), which launches a detached runner process (runner.py). The window
-only watches: every 250 ms it asks the engine (remote.py) to re-read the runner's state from disk and, if
-anything changed, render() copies engine.s onto the widgets. Closing the window does not stop a job.
+Flow: buttons call remote.start(job), which launches a detached runner process (runner.py). The window
+only watches: every 250 ms it asks remote.py to re-read status.json and, if anything changed, render() draws
+what viewmodel.view() says. What to show, which buttons and which dialog are decided in viewmodel.py, not here.
+Closing the window does not stop a job.
 """
 import re
 from pathlib import Path
@@ -12,12 +13,12 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from .config import CHECK_FREQUENCIES, CHECK_TIMES, normalise_directory  # noqa: E402
 from .engine import LOG_LIMIT  # noqa: E402
-from .viewmodel import log_colour, subtitle  # noqa: E402
-from . import runstate  # noqa: E402
+from .viewmodel import confirmation, log_colour, view  # noqa: E402
+from . import status  # noqa: E402
 from .remote import Remote  # noqa: E402
 
 CSS = """
@@ -50,20 +51,6 @@ CSS = """
 .dim-row { opacity: 0.55; }
 """
 
-# (icon, title, tone). While running, the icon/title depend on which step is running.
-PHASES = {
-    "error":    ("window-close-symbolic", "Error", "red"),
-    "ready":    ("3d-box-symbolic", "Ready to Switch", "blue"),
-    "updates":  ("document-save-symbolic", "Updates Available", "blue"),
-    "restart":  ("system-shutdown-symbolic", "Restart to Finish", "green"),
-    "uptodate": ("object-select-symbolic", "Up to Date", "green"),
-}
-RUNNING = {
-    "update":   ("arrows-circle-symbolic", "Updating Flake Inputs"),
-    "build":    ("3d-box-symbolic", "Building…"),
-    "switch":   ("arrows-circle-symbolic", "Switching…"),
-    "rollback": ("edit-undo-symbolic", "Rolling Back…"),
-}
 TONES = ["tone-dark", "tone-blue", "tone-green", "tone-red"]
 # terminal colours (dark theme, light theme)
 INK = {True: {"green": "#86E3A0", "blue": "#80B3F4", "red": "#FF8C80"},
@@ -78,12 +65,6 @@ def icon(name):
     """Icon name, or a stock fallback if the theme doesn't ship it."""
     theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
     return name if theme.has_icon(name) else ICON_FALLBACK.get(name, name)
-
-
-def phase_view(s, phase):
-    if phase == "running":
-        return (*RUNNING.get(s.running, ("arrows-circle-symbolic", "Starting…")), "dark")
-    return PHASES[phase]
 
 
 STEP_ICONS = {  # pipeline row status -> (icon, css class)
@@ -108,18 +89,19 @@ def combo_row(title, labels, selected, callback):
 
 
 class Window(Adw.ApplicationWindow):
-    def __init__(self, app, cfg, auto_check=False, prompt=False):
+    def __init__(self, app, cfg):
         super().__init__(application=app, title="NixOS Updater", default_width=640, default_height=900)
         self.cfg = cfg
-        self.window_lock = runstate.hold_window_lock()   # tells the runner a window is open
-        self.engine = Remote(cfg, self._show_switch_dialog)
+        self.window_lock = status.hold_window_lock()   # tells the runner a window is open
+        self.remote = Remote(cfg)
+        self._dialog = None   # the confirm dialog on screen, if any
         self._log_shown = self._rendered = 0   # log lines shown so far (counted from the job's first line)
         self._pulse_id = 0
         self._inputs_sig = None
         self.show_unchanged = False
 
-        # Ship the GNOME Icon Library symbolics the theme lacks (new-format SVGs: need GTK >= 4.20 to recolour) (data/icons/hicolor/...). Added as
-        # a search path, so an icon the user's theme already has still wins.
+        # Ship the GNOME Icon Library symbolics the theme lacks (data/icons/hicolor/...). Added as a search
+        # path, so an icon the user's theme already has still wins.
         icons = Path(__file__).resolve().parent.parent / "data" / "icons"
         Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(str(icons))
         Gtk.Window.set_default_icon_name("dev.local.NixosUpdater")   # the app icon (data/icons/.../scalable/apps)
@@ -141,10 +123,6 @@ class Window(Adw.ApplicationWindow):
 
         self.render()
         GLib.timeout_add(250, self._poll)
-        if auto_check:
-            GLib.idle_add(lambda: self.engine.start("check"))
-        if prompt:
-            GLib.idle_add(self._prompt_pending)
 
     # ====================================================================
     # Top section: status card, action buttons, terminal
@@ -174,10 +152,10 @@ class Window(Adw.ApplicationWindow):
         self.progress = Gtk.ProgressBar(halign=Gtk.Align.CENTER, margin_top=10)
         self.progress.set_size_request(280, -1)
         self.btn_cancel = Gtk.Button(label="Cancel", css_classes=["pill"], halign=Gtk.Align.CENTER, margin_top=8)
-        self.btn_cancel.connect("clicked", lambda _b: self.engine.cancel())
+        self.btn_cancel.connect("clicked", lambda _b: self.remote.cancel())
         self.btn_review = Gtk.Button(label="Review & Switch", css_classes=["pill", "suggested-action"],
                                      halign=Gtk.Align.CENTER, margin_top=8)
-        self.btn_review.connect("clicked", lambda _b: self._show_switch_dialog())
+        self.btn_review.connect("clicked", lambda _b: self.show_pending())
         def revealed(child):
             return Gtk.Revealer(child=child, transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN,
                                 transition_duration=250)
@@ -188,13 +166,13 @@ class Window(Adw.ApplicationWindow):
         return self.card
 
     def _build_actions(self):
-        """[Check for Updates | Roll Back]  |  Rebuild   Rebuild & Switch"""
+        """[Check for Updates | Roll back flake]  |  Rebuild   Rebuild & Switch"""
         def button(label, icon_name, job, classes=()):
             b = Gtk.Button(child=Adw.ButtonContent(label=label, icon_name=icon(icon_name)), css_classes=list(classes))
-            b.connect("clicked", lambda _b: self.engine.start(job))
+            b.connect("clicked", lambda _b: self.remote.start(job))
             return b
         self.btn_check = button("Check for Updates", "arrows-circle-symbolic", "check")
-        self.btn_rollback = button("Roll Back", "edit-undo-symbolic", "rollback")
+        self.btn_rollback = button("Roll back flake", "edit-undo-symbolic", "rollback")
         self.btn_rebuild = button("Rebuild", "3d-box-symbolic", "rebuild")
         self.btn_switch = button("Rebuild & Switch", "media-playback-start-symbolic", "rebuild_switch",
                                  ["pill", "suggested-action"])
@@ -384,7 +362,7 @@ class Window(Adw.ApplicationWindow):
         self.cfg.directory = directory
         self.dir_row.set_text(directory)
         self.cfg.save()
-        self.engine.refresh()
+        self.remote.refresh()
         self.render()
 
     # ====================================================================
@@ -429,42 +407,38 @@ class Window(Adw.ApplicationWindow):
         reset.set_visible(False)
 
     # ====================================================================
-    # Roll back: its own section, since it isn't part of the pipeline
-    # ====================================================================
-    # ====================================================================
-    # Rendering: engine state -> widgets. Always on the UI thread.
+    # Rendering: status -> widgets. Always on the UI thread.
     # ====================================================================
     def _poll(self):
         """Re-read the runner's state; redraw only if something changed."""
-        if self.engine.poll():
+        if self.remote.poll():
             self.render()
+        if self.remote.take_offer():   # a job we watched finished with a build to confirm
+            self.show_pending()
         return GLib.SOURCE_CONTINUE
 
     def render(self):
-        s = self.engine.s
-        phase = s.phase()
-        icon_name, title, tone = phase_view(s, phase)
-        running = phase == "running"
+        s = self.remote.s
+        v = view(s, self.remote.folder, self.cfg)
 
-        self.status_icon.set_from_icon_name(icon(icon_name))
-        self.status_title.set_label(title)
-        self.status_sub.set_label(subtitle(s, phase, self.cfg))
+        self.status_icon.set_from_icon_name(icon(v.icon))
+        self.status_title.set_label(v.title)
+        self.status_sub.set_label(v.subtitle)
         for cls in TONES:
             self.card.remove_css_class(cls)
-        self.card.add_css_class(f"tone-{tone}")
+        self.card.add_css_class(f"tone-{v.tone}")
 
-        self.cancel_rev.set_reveal_child(running and s.running not in ("rollback", "switch"))   # never kill an activation
-        self.review_rev.set_reveal_child(phase == "ready")
-        show_progress = running and s.running == "build"
-        self.progress_rev.set_reveal_child(show_progress)
-        if show_progress:
+        self.cancel_rev.set_reveal_child(v.can_cancel)
+        self.review_rev.set_reveal_child(v.can_review)
+        self.progress_rev.set_reveal_child(v.show_progress)
+        if v.show_progress:
             if s.progress and s.progress[1]:
                 self.progress.set_fraction(s.progress[0] / s.progress[1])
             elif not self._pulse_id:
                 self._pulse_id = GLib.timeout_add(200, self._pulse)
         for b in (self.btn_check, self.btn_rebuild, self.btn_switch):
-            b.set_sensitive(not running)
-        self.btn_rollback.set_sensitive(s.rollback_available and not running)
+            b.set_sensitive(v.can_start)
+        self.btn_rollback.set_sensitive(v.can_roll_back)
 
         self._render_log(s)
         self._render_inputs(s)
@@ -477,7 +451,7 @@ class Window(Adw.ApplicationWindow):
 
     def _pulse(self):
         """Keeps the progress bar moving until the first [n/m built] line arrives."""
-        s = self.engine.s
+        s = self.remote.s
         if s.running == "build" and not (s.progress and s.progress[1]):
             self.progress.pulse()
             return GLib.SOURCE_CONTINUE
@@ -521,7 +495,7 @@ class Window(Adw.ApplicationWindow):
             buf.insert(buf.get_end_iter(), line + "\n")
 
     def _render_last_line(self):
-        log = self.engine.s.log
+        log = self.remote.s.log
         if not log:
             return
         ink = INK[Adw.StyleManager.get_default().get_dark()]
@@ -535,57 +509,42 @@ class Window(Adw.ApplicationWindow):
         self.last_line.set_markup(markup)
 
     # ====================================================================
-    # Dialogs: "switch now?"
+    # Confirm dialogs: viewmodel.confirmation() decides which one (if any); this only draws it
     # ====================================================================
-    def _prompt_pending(self):
-        """Opened from a notification: go straight to the confirmation that is waiting."""
-        phase = self.engine.s.phase()
-        if phase == "ready":
-            self._show_switch_dialog()
-        elif phase == "updates":
-            self._show_build_dialog()
-        return GLib.SOURCE_REMOVE
+    def check(self):
+        self.remote.start("check")
 
-    def _show_build_dialog(self):
-        n = sum(i.changed for i in self.engine.s.inputs)
-        dialog = Adw.AlertDialog.new("Rebuild & Switch?", f"{n} flake input{'s' if n != 1 else ''} changed since the "
-                                     "last switch. This builds the new system, then asks you to confirm before switching.")
-        dialog.add_response("later", "Not now")
-        dialog.add_response("build", "Rebuild & Switch")
-        dialog.set_response_appearance("build", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("build")
+    def show_pending(self):
+        """The confirm dialog the current state calls for. Never a second one on top of one that is open."""
+        d = confirmation(self.remote.s, self.remote.folder, self._dialog)
+        if not d:
+            return
+        dialog = Adw.AlertDialog.new(d.title, d.body)
+        for response, label in d.responses:
+            dialog.add_response(response, label)
+        dialog.set_response_appearance(d.suggested, Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response(d.default)
         dialog.set_close_response("later")
-        dialog.connect("response", lambda _d, r: self.engine.start("rebuild_switch") if r == "build" else None)
+        dialog.connect("response", lambda _d, r: d.jobs.get(r) and self.remote.start(d.jobs[r]))
+        dialog.connect("closed", lambda _d: setattr(self, "_dialog", None))
+        self._dialog = dialog
         dialog.present(self)
-        return GLib.SOURCE_REMOVE
-
-    def _show_switch_dialog(self):
-        s = self.engine.s
-        lines = [f"Generation {s.generation} → {s.new_generation}"]
-        if s.new_kernel != "?":
-            lines.append(f"Kernel {s.kernel} → {s.new_kernel}")
-        if s.packages:
-            c, a, r = s.packages
-            lines.append(f"Packages: {c} changed · {a} added · {r} removed")
-        if s.new_kernel not in ("?", s.kernel):
-            lines.append("\nThe kernel changed: reboot after switching to run it.")
-        dialog = Adw.AlertDialog.new(f"Switch to generation {s.new_generation}?", "\n".join(lines))
-        dialog.add_response("later", "Not now")
-        dialog.add_response("boot", "On next boot")
-        dialog.add_response("now", "Switch now")
-        dialog.set_response_appearance("now", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("now")
-        dialog.set_close_response("later")
-        dialog.connect("response", lambda _d, r: {"now": lambda: self.engine.start("switch"),
-                                                  "boot": lambda: self.engine.start("switch_boot")}.get(r, lambda: None)())
-        dialog.present(self)
-        return GLib.SOURCE_REMOVE
 
 
 class App(Adw.Application):
-    def __init__(self, cfg, auto_check=False, prompt=False):
-        super().__init__(application_id="dev.local.NixosUpdater")
-        self.cfg, self.auto_check, self.prompt = cfg, auto_check, prompt
+    """One window per login: `nixos-updater --prompt` or `--check` run again later (a notification click,
+    say) hands its flag to the window that is already open, which comes forward."""
 
-    def do_activate(self):
-        (self.props.active_window or Window(self, self.cfg, self.auto_check, self.prompt)).present()
+    def __init__(self, cfg):
+        super().__init__(application_id="dev.local.NixosUpdater", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.cfg = cfg
+
+    def do_command_line(self, command_line):
+        flags = command_line.get_arguments()[1:]
+        win = self.props.active_window or Window(self, self.cfg)
+        win.present()
+        if "--check" in flags:
+            win.check()
+        if "--prompt" in flags:
+            win.show_pending()
+        return 0
